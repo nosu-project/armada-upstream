@@ -15,6 +15,7 @@ import { IdLog, type IdLogKV } from "@/lib/db/idLog";
 import { perfCount } from "@/lib/perf";
 
 import type { NostrEvent } from "@nostrify/nostrify";
+import { BoundedMap } from "@/lib/boundedMap";
 
 /**
  * The memo keys on the first 128 bits of the id; the full id is still checked
@@ -86,10 +87,19 @@ type Hashed = Pick<NostrEvent, "pubkey" | "created_at" | "kind" | "tags" | "cont
  */
 // Sized for a plane: one access plane alone is thousands of wraps, each checked several
 // times a pass, and a smaller FIFO evicted them before the next check, re-hashing each.
-const HASHED_MAX = 16_384;
+/**
+ * …and 16 MB of content: an entry holds its event's whole content, and access-plane
+ * wraps run ~28 KB, so the count alone let this hold hundreds of MB on a phone. An
+ * evicted copy is only hashed again. Cleared on logout: it holds decrypted seals.
+ */
+const hashed = new BoundedMap<string, Hashed>({
+  name: "verify:hashed",
+  max: 16_384,
+  maxSize: 16 * 1024 * 1024,
+  sizeOf: (h) => h.content.length,
+});
 /** Max unbroken hashing in {@link verifyEventsOnce} before yielding. */
 const HASH_SLICE_MS = 8;
-const hashed = new Map<string, Hashed>();
 
 function tagsEqual(a: string[][], b: string[][]): boolean {
   if (a === b) return true;
@@ -114,9 +124,6 @@ export function idIsHash(event: NostrEvent): boolean {
     tagsEqual(seen.tags, event.tags)
   ) {
     perfCount("crypto.idHash (copy hit)", 0, 1, "events");
-    // Most recently used last, so eviction drops the coldest.
-    hashed.delete(event.id);
-    hashed.set(event.id, seen);
     return true;
   }
   let ok: boolean;
@@ -135,7 +142,6 @@ function rememberHashed(event: NostrEvent): void {
   // NIP-01 ephemeral events are never served again (typing, call presence): remembering
   // one only evicts a stored wrap the next plane pass re-checks.
   if (event.kind >= 20000 && event.kind < 30000) return;
-  if (hashed.size >= HASHED_MAX) hashed.delete(hashed.keys().next().value!);
   // A snapshot: a caller may go on to mutate the object it passed.
   const { pubkey, created_at, kind, content } = event;
   hashed.set(event.id, { pubkey, created_at, kind, content, tags: event.tags.map((t) => [...t]) });
@@ -294,6 +300,11 @@ export async function verifyEventsOnce(
 }
 
 /** Test seam: forget every verified id, and stop persisting. */
+/** What {@link hashed} holds, for tests. */
+export function hashedHeld(): { entries: number; chars: number } {
+  return { entries: hashed.size, chars: hashed.totalSize };
+}
+
 export function _resetVerifyCacheForTests(): void {
   verified.clear();
   hashed.clear();
