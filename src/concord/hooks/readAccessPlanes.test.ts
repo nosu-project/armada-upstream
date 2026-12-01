@@ -41,11 +41,12 @@ async function wraps(n: number, at: number, on = plane): Promise<NostrEvent[]> {
   return Array.from({ length: n }, () => ({ ...wrap, id: bytesToHex(randomBytes(32)), created_at: at }));
 }
 
-/** `n` real, distinct plane wraps (each id its hash), dated `at`. */
-async function realWraps(n: number, at: number): Promise<NostrEvent[]> {
+/** `n` real, distinct plane wraps (each id its hash), dated `at` (or `at(i)`). */
+async function realWraps(n: number, at: number | ((i: number) => number), on = plane): Promise<NostrEvent[]> {
   return Promise.all(Array.from({ length: n }, async (_, i) => {
-    const rumor = buildRumor({ kind: 3303, content: `x${i}`, tags: [], pubkey: getPublicKey(sk), createdAtSecs: at });
-    return wrapSeal(await sealRumor(rumor, KIND_SEAL_ENCRYPTED, plane, signer), plane);
+    const createdAtSecs = typeof at === "number" ? at : at(i);
+    const rumor = buildRumor({ kind: 3303, content: `x${i}`, tags: [], pubkey: getPublicKey(sk), createdAtSecs });
+    return wrapSeal(await sealRumor(rumor, KIND_SEAL_ENCRYPTED, on, signer), on, { createdAt: createdAtSecs });
   }));
 }
 
@@ -151,6 +152,50 @@ describe("readAccessPlanes", () => {
     expect(planeReadsHeld().wraps).toBeLessThanOrEqual(PLANE_READS_MAX_WRAPS);
   });
 
+  it("keeps reading only what is new on a community past the whole-wrap budget", async () => {
+    const other = bytesToHex(randomBytes(32));
+    const otherPlane = accessPlane(community, Buffer.from(other, "hex"));
+    const now = Math.floor(Date.now() / 1000);
+    const at = (i: number) => now - 86_400 + i;
+    const events = [...(await realWraps(750, at)), ...(await realWraps(750, at, otherPlane))];
+    const filters: NostrFilter[] = [];
+    const nostr = { relay: () => relayOver(events, filters) };
+    await readAccessPlanes(nostr as never, community, [channel, other], signal);
+    // Three relays' entries of both planes: past the whole-wrap budget, held slim.
+    expect(planeReadsHeld()).toEqual({ planes: 6, wraps: 4_500, whole: 0 });
+    expect(4_500).toBeGreaterThan(PLANE_READS_MAX_WRAPS);
+
+    filters.length = 0;
+    opens.count = 0;
+    expect(await readAccessPlanes(nostr as never, community, [channel, other], signal)).toHaveLength(1_500);
+    // Every plane on every relay asked only since the last read, and nothing reopened.
+    expect(filters).toHaveLength(6);
+    expect(filters.every((f) => f.since !== undefined)).toBe(true);
+    expect(opens.count).toBe(0);
+  }, 60_000);
+
+  it("hands a member each page's deliveries while the rest of a flooded plane is still read", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const at = (i: number) => now - 86_400 + i;
+    // 450 wraps: three pages, the first of them answered at once, the rest held back.
+    const events = await realWraps(450, at);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const filters: NostrFilter[] = [];
+    const served = relayOver(events, filters);
+    const nostr = { relay: () => ({ query: async (fs: NostrFilter[]) => (fs[0].until !== undefined ? held.then(() => served.query(fs)) : served.query(fs)) }) };
+    const early: string[] = [];
+    let settled = false;
+    const read = readAccessPlanes(nostr as never, community, [channel], signal, { partial: true, onOpened: (batch) => early.push(...batch.map((b) => b.opened.wrapId ?? "")) })
+      .finally(() => (settled = true));
+    await vi.waitFor(() => expect(early.length).toBeGreaterThanOrEqual(200), { timeout: 20_000 });
+    expect(settled).toBe(false);
+    // The newest page: what a delivery just made lands on.
+    expect(new Set(early)).toEqual(new Set(events.slice(-200).map((e) => e.id)));
+    release();
+    expect(await read).toHaveLength(450);
+  }, 60_000);
+
   it("drops a plane's held wraps once its full read has expired", async () => {
     const other = bytesToHex(randomBytes(32));
     const otherPlane = accessPlane(community, Buffer.from(other, "hex"));
@@ -183,6 +228,15 @@ describe("readAccessPlanes", () => {
       relay: (url: string) => (url === "wss://a.test" ? relayOver([], []) : { query: async () => Promise.reject(new Error("timeout")) }),
     };
     await expect(readAccessPlanes(nostr as never, community, [channel], signal)).rejects.toThrow(/1 of 3/);
+  });
+
+  it("hands a member what a minority of relays served, and still throws when none answered", async () => {
+    const plane = await wraps(2, 1_000);
+    const fails = { query: async () => Promise.reject(new Error("timeout")) };
+    const minority = { relay: (url: string) => (url === "wss://a.test" ? relayOver(plane, []) : fails) };
+    expect(await readAccessPlanes(minority as never, community, [channel], signal, { partial: true })).toHaveLength(2);
+    clearAccessPlaneMemory();
+    await expect(readAccessPlanes({ relay: () => fails } as never, community, [channel], signal, { partial: true })).rejects.toThrow(/0 of 3/);
   });
 
   it("reads again only what is new, and still answers with the whole plane", async () => {

@@ -25,12 +25,13 @@ import type { ArmadaSqlDriver, SqlRow, SqlValue } from "./driver";
  * Hoisted because `vi.mock`'s factory runs before the module body.
  */
 const native = vi.hoisted(() => {
-  /** `queryRows`: the most rows any one query crossing carried. */
-  const calls = { query: 0, queryRows: 0, event: 0, count: 0, remove: 0, kvSet: 0, kvOps: 0 };
+  /** `queryRows`/`queryChars`: the most rows / JSON chars any one query crossing carried. */
+  const calls = { query: 0, queryRows: 0, queryChars: 0, overflow: 0, event: 0, count: 0, remove: 0, kvSet: 0, kvOps: 0 };
   /** Every `kvOps` batch as sent, for asserting what crossed. */
   const kvBatches: Array<Array<{ op: string; key?: string }>> = [];
   let store: {
-    queryTenantPage(tenant: string, filter: NostrFilter, before?: number): Promise<{ rumors: NostrRumor[]; next?: number }>;
+    queryTenantPage(tenant: string, filter: NostrFilter, before?: number, opts?: { maxChars?: number }): Promise<{ rumors: NostrRumor[]; next?: number }>;
+    queryTenant(tenant: string, filters: NostrFilter[], opts?: { maxChars?: number }): Promise<NostrRumor[]>;
     tenant(id: string): {
       query(filters: NostrFilter[]): Promise<NostrRumor[]>;
       event(rumor: NostrRumor): Promise<void>;
@@ -61,18 +62,35 @@ const native = vi.hoisted(() => {
       for (const key of Object.keys(calls) as (keyof typeof calls)[]) calls[key] = 0;
     },
     plugin: {
-      async query({ tenant, filters }: { tenant: string; filters: string }) {
+      async query({ tenant, filters, maxChars }: { tenant: string; filters: string; maxChars?: number }) {
         calls.query++;
-        const rumors = await store.tenant(tenant).query(JSON.parse(filters) as NostrFilter[]);
+        store.tenant(tenant);
+        let rumors: NostrRumor[];
+        try {
+          rumors = await store.queryTenant(tenant, JSON.parse(filters) as NostrFilter[], maxChars === undefined ? undefined : { maxChars });
+        } catch (error) {
+          if ((error as Error).name !== "ReadTooLarge") throw error;
+          calls.overflow++;
+          return { overflow: true };
+        }
+        const text = JSON.stringify(rumors);
         calls.queryRows = Math.max(calls.queryRows, rumors.length);
-        return { rumors: JSON.stringify(rumors) };
+        calls.queryChars = Math.max(calls.queryChars, text.length);
+        return { rumors: text };
       },
-      async queryPage({ tenant, filter, before }: { tenant: string; filter: string; before?: string }) {
+      async queryPage({ tenant, filter, before, maxChars }: { tenant: string; filter: string; before?: string; maxChars?: number }) {
         if (native.noQueryPage) throw new Error("Unknown ArmadaDB op: queryPage");
         calls.query++;
-        const page = await store.queryTenantPage(tenant, JSON.parse(filter) as NostrFilter, before === undefined ? undefined : Number(before));
+        const page = await store.queryTenantPage(
+          tenant,
+          JSON.parse(filter) as NostrFilter,
+          before === undefined ? undefined : Number(before),
+          maxChars === undefined ? undefined : { maxChars },
+        );
+        const text = JSON.stringify(page.rumors);
         calls.queryRows = Math.max(calls.queryRows, page.rumors.length);
-        return { rumors: JSON.stringify(page.rumors), ...(page.next !== undefined ? { next: String(page.next) } : {}) };
+        calls.queryChars = Math.max(calls.queryChars, text.length);
+        return { rumors: text, ...(page.next !== undefined ? { next: String(page.next) } : {}) };
       },
       async event({ tenant, rumors }: { tenant: string; rumors: string }) {
         calls.event++;
@@ -161,7 +179,8 @@ vi.mock("@capacitor/core", () => ({
   registerPlugin: () => native.plugin,
 }));
 
-const { hasNativeArmadaDB, KV_CROSSING_CHARS, KV_CROSSING_OPS, NativeArmadaDB, READ_PAGE } = await import("./NativeArmadaDB");
+const { hasNativeArmadaDB, KV_CROSSING_CHARS, KV_CROSSING_OPS, KV_LIST_PAGE, NativeArmadaDB, READ_CHARS, READ_PAGE } = await import("./NativeArmadaDB");
+const { kvPages } = await import("./kvPages");
 const { SqliteArmadaDB } = await import("./SqliteArmadaDB");
 
 /** The whole driver contract, over Node's built-in SQLite. */
@@ -381,6 +400,60 @@ describe("NativeArmadaDB", () => {
       expect(await db.tenant("t").query([window])).toEqual(await whole([window]));
     });
 
+    describe("by size", () => {
+      /** 40 rows of ~110 KB: 4.4M chars, past {@link READ_CHARS}. */
+      const BIG = 110_000;
+      async function seedBig(): Promise<string[]> {
+        const ids = Array.from({ length: 40 }, (_, i) => `big${String(i).padStart(3, "0")}`);
+        await Promise.all(ids.map((id, i) =>
+          db.tenant("t").event(rumor({ id, created_at: 30_000 + i, kind: i % 2 ? 7 : 1, content: "y".repeat(BIG) }))));
+        for (const key of Object.keys(native.calls) as (keyof typeof native.calls)[]) native.calls[key] = 0;
+        return ids;
+      }
+      /** One row past the budget is the most a crossing may carry. */
+      const crossingCap = READ_CHARS + BIG + 1000;
+
+      it("re-reads a limited read whose answer would pass the budget a page at a time", async () => {
+        await seedBig();
+        const got = await db.tenant("t").query([{ limit: 100 }]);
+        expect(got).toEqual(await whole([{ limit: 100 }]));
+        expect(native.calls.overflow).toBe(1);
+        expect(native.calls.query).toBeGreaterThan(2);
+        expect(native.calls.queryChars).toBeLessThanOrEqual(crossingCap);
+      });
+
+      it("pages each filter of an overflowing read on its own, and merges them", async () => {
+        await seedBig();
+        const filters: NostrFilter[] = [{ kinds: [1], limit: 30 }, { kinds: [7], limit: 30 }, { limit: 3 }];
+        expect(await db.tenant("t").query(filters)).toEqual(await whole(filters));
+        expect(native.calls.queryChars).toBeLessThanOrEqual(crossingCap);
+      });
+
+      it("splits an overflowing ids read into chunks", async () => {
+        const ids = await seedBig();
+        expect(await db.tenant("t").query([{ ids }])).toEqual(await whole([{ ids }]));
+        expect(native.calls.overflow).toBe(1);
+        expect(native.calls.queryChars).toBeLessThanOrEqual(crossingCap);
+        // The limit applies before the budget: five rows fit in one answer.
+        native.calls.query = 0;
+        expect(await db.tenant("t").query([{ ids, limit: 5 }])).toEqual(await whole([{ ids, limit: 5 }]));
+        expect(native.calls.query).toBe(1);
+      });
+
+      it("pages an unlimited read by size too", async () => {
+        await seedBig();
+        expect(await db.tenant("t").query([{ kinds: [1, 7] }])).toEqual(await whole([{ kinds: [1, 7] }]));
+        expect(native.calls.overflow).toBe(0);
+        expect(native.calls.queryChars).toBeLessThanOrEqual(crossingCap);
+      });
+
+      it("keeps a read under the budget to one crossing", async () => {
+        await seedBig();
+        expect(await db.tenant("t").query([{ limit: 10 }])).toHaveLength(10);
+        expect(native.calls.query).toBe(1);
+      });
+    });
+
     it("merges a paged filter with bounded ones, deduped and newest first", async () => {
       await seed(READ_PAGE + 10);
       const filters: NostrFilter[] = [{ ids: ["r000003"] }, { kinds: [1] }, { limit: 5 }];
@@ -530,6 +603,31 @@ describe("NativeArmadaDB", () => {
     expect(native.kvBatches.flat().filter((op) => op.op === "get")).toHaveLength(1);
     expect(await Promise.all(reads)).toEqual(Array(100).fill(0));
     expect((await listed).length).toBe(KV_CROSSING_OPS * 2 + 5);
+  });
+
+  it("lists a prefix larger than a page a page per crossing, whole and in order", async () => {
+    const keys = Array.from({ length: 300 }, (_, i) => `big:${String(i).padStart(4, "0")}`);
+    await Promise.all(keys.map((k, i) => db.kv.set(k, i)));
+    native.kvBatches.length = 0;
+
+    const all = await db.kv.list<number>({ prefix: "big:" });
+    expect(all.map((e) => e.key)).toEqual(keys);
+    const lists = native.kvBatches.flat().filter((op) => op.op === "list");
+    expect(lists.length).toBe(Math.ceil(300 / KV_LIST_PAGE));
+    expect(lists.every((op) => (op as { limit?: number }).limit! <= KV_LIST_PAGE)).toBe(true);
+
+    expect((await db.kv.list<number>({ prefix: "big:" }, { reverse: true })).map((e) => e.key)).toEqual([...keys].reverse());
+    expect((await db.kv.list<number>({ prefix: "big:" }, { limit: 200 })).map((e) => e.key)).toEqual(keys.slice(0, 200));
+    expect((await db.kv.list<number>({ prefix: "big:", start: "big:0250" })).map((e) => e.key)).toEqual(keys.slice(250));
+  });
+
+  it("walks a prefix a page at a time", async () => {
+    const keys = Array.from({ length: 70 }, (_, i) => `walk:${String(i).padStart(3, "0")}`);
+    await Promise.all(keys.map((k) => db.kv.set(k, "v")));
+    const pages: string[][] = [];
+    for await (const page of kvPages(db.kv, "walk:", 32)) pages.push(page.map((e) => e.key));
+    expect(pages.map((p) => p.length)).toEqual([32, 32, 6]);
+    expect(pages.flat()).toEqual(keys);
   });
 
   it("closes a crossing once its writes pass the size cap", async () => {

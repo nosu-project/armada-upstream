@@ -15,10 +15,12 @@ import { useGuestbook } from "@/concord/hooks/useGuestbook";
 import { useNewlyOwed, useOwedReread } from "@/concord/hooks/useOwedReread";
 import { accessPlane, parseDelivery, type ParsedDelivery } from "@/concord/lib/delivery";
 import { hex32 } from "@/concord/lib/derive";
+import type { OpenedEvent } from "@/concord/lib/stream";
 import { rereadOnBackoff } from "@/concord/lib/quorum";
 import type { Community } from "@/concord/lib/types";
 import { adoptWriterDeliveries, canPostIn, canReactIn, subscribeWriterKeys, writerKeysReady, writerNeeds } from "@/concord/lib/writerKeys";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
+import { logSync } from "@/lib/syncLog";
 
 let warmedSig = 0;
 const bumpOnWarm = (l: () => void) => {
@@ -58,13 +60,41 @@ export function useWriterAccess(community: Community | undefined): void {
       : undefined,
   );
 
+  // Adopts a batch of opened plane deliveries for what is owed now; read through a ref so the
+  // query's per-page callback (built once per read) sees the latest fold.
+  const adoptRef = useRef<(batch: ReadonlyArray<{ channelIdHex: string; opened: OpenedEvent }>, log: boolean) => Promise<void>>(async () => {});
+  adoptRef.current = async (batch, log) => {
+    const nip44 = user?.signer.nip44;
+    if (!community || !folded || !me || !nip44 || batch.length === 0) return;
+    const byChannel = new Map<string, ParsedDelivery[]>();
+    for (const { channelIdHex, opened } of batch) {
+      const d = parseDelivery(opened);
+      if (!d) continue;
+      const list = byChannel.get(channelIdHex);
+      if (list) list.push(d);
+      else byChannel.set(channelIdHex, [d]);
+    }
+    for (const { id: channelIdHex, need } of needs) {
+      const deliveries = byChannel.get(channelIdHex) ?? [];
+      if (!log && deliveries.length === 0) continue;
+      const took = await adoptWriterDeliveries(deliveries, folded, community.id, channelIdHex, me, (pk, wrapped) => nip44.decrypt(pk, wrapped)).catch(() => false);
+      // Only while the key itself is owed: a manager may lack the certifier for good.
+      if (log && need.key) logSync("writers", `${community.idHex.slice(0, 8)} #${channelIdHex.slice(0, 8)}: writer key e${need.epoch} owed; ${deliveries.length} delivery(ies) read, ${took ? "took what was mine" : "none usable for me yet"}`);
+    }
+  };
+
   const query = useQuery({
     queryKey: ["concord", "writer-access", community?.idHex ?? null, community?.rootEpoch.toString() ?? null, owedKey, heldSig],
     enabled: Boolean(community && owed.length > 0),
     staleTime: 15_000,
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
-    queryFn: ({ signal }) => readAccessPlanes(nostr, community!, owed, signal),
+    queryFn: ({ signal }) =>
+      // Each page's deliveries are taken as they arrive: the key is usually on the first.
+      readAccessPlanes(nostr, community!, owed, signal, { partial: true, onOpened: (batch) => void adoptRef.current(batch, false) }).catch((err: unknown) => {
+        logSync("writers", `${community!.idHex.slice(0, 8)}: reading owed writer keys failed: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
+      }),
   });
   const refetch = useCoalescedRefetch(query.refetch);
   const planePks = useMemo(
@@ -95,23 +125,8 @@ export function useWriterAccess(community: Community | undefined): void {
   }, [backoff, refetch]);
 
   useEffect(() => {
-    const nip44 = user?.signer.nip44;
-    if (!community || !folded || !me || !nip44 || !query.data?.length) return;
-    const byChannel = new Map<string, ParsedDelivery[]>();
-    for (const { channelIdHex, opened } of query.data) {
-      const d = parseDelivery(opened);
-      if (!d) continue;
-      const list = byChannel.get(channelIdHex);
-      if (list) list.push(d);
-      else byChannel.set(channelIdHex, [d]);
-    }
-    void (async () => {
-      for (const [channelIdHex, deliveries] of byChannel) {
-        await adoptWriterDeliveries(deliveries, folded, community.id, channelIdHex, me, (pk, wrapped) => nip44.decrypt(pk, wrapped)).catch(() => false);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [community?.idHex, folded, me, query.data]);
+    if (query.data?.length) void adoptRef.current(query.data, true);
+  }, [community?.idHex, folded, me, query.data, owedKey]);
 }
 
 /** Whether this member may post in the Channel now (Vector `can_post`), re-read as writer keys land. */
