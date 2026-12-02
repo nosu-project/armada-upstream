@@ -20,6 +20,7 @@
     "parity:extract": "node scripts/vector-parity/extract.mjs \"$VECTOR_SRC\" > scripts/vector-parity/points.json",
     "test": "tsc --noEmit && eslint --cache . && npm run i18n:check && vitest run --passWithNoTests --reporter=dot && vite build -l error && npm run build:electron",
     "test:perf": "ARMADA_TEST_PERF=1 vitest run --passWithNoTests",
+    "bench:delivery": "vitest run --config vitest.bench.config.ts --disableConsoleIntercept",
     "test:e2e": "playwright test",
     "build:wasm": "node scripts/build-wasm.mjs",
     "predev": "npm run build:wasm",
@@ -29,6 +30,8 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@blobbi-kit/core": "^0.4.0",
+    "@blobbi-kit/react": "^0.4.0",
     "@capacitor-community/safe-area": "^8.0.1",
     "@capacitor/android": "^8.5.3",
     "@capacitor/app": "^8.0.0",
@@ -81,6 +84,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.0.0",
     "date-fns": "^3.6.0",
+    "dompurify": "^3.5.0",
     "emoji-mart": "^5.6.0",
     "fflate": "^0.8.3",
     "gifenc": "^1.0.3",

@@ -9,11 +9,14 @@ import {
   BannedFromCommunityError,
   BlockedCommunityError,
   DissolvedCommunityError,
+  bundleToEntry,
   useCommunityActions,
   type InvitePreview,
 } from "@/concord/hooks/useCommunityActions";
 import { CommunityBlocked } from "@/concord/components/CommunityBlocked";
-import { useCommunity } from "@/concord/hooks/useCommunityList";
+import { INVITE_PREVIEW_PARAM } from "@/concord/lib/inviteDiscovery";
+import { useCommunity, useIsPreviewOnly } from "@/concord/hooks/useCommunityList";
+import { startCommunityPreview } from "@/concord/lib/communityPreview";
 import { InviteDetail } from "@/concord/pages/InvitesPage";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { toast } from "@/hooks/useToast";
@@ -51,12 +54,29 @@ export function InvitePage() {
 
   const fragment = (location.hash || window.location.hash).replace(/^#/, "").trim();
   const invite = naddr && fragment ? parseInviteRoute(naddr, fragment) : undefined;
+  const previewRequested = new URLSearchParams(location.search).has(INVITE_PREVIEW_PARAM);
+  const openPreview = () => navigate({ search: `?${INVITE_PREVIEW_PARAM}=1`, hash: location.hash });
 
   // A link to a community already held opens it: Accept would never re-key it.
   const held = useCommunity(resolved?.communityId);
+  const previewOnly = useIsPreviewOnly(resolved?.communityId);
+  const member = Boolean(held) && !previewOnly;
   useEffect(() => {
-    if (resolved && held) navigate(`/c/${encodeURIComponent(resolved.communityId)}`, { replace: true });
-  }, [resolved, held, navigate]);
+    if (resolved && member) navigate(`/c/${encodeURIComponent(resolved.communityId)}`, { replace: true });
+  }, [resolved, member, navigate]);
+
+  // A preview opens the community page itself on the bundle, held in memory only.
+  // Replacing this entry keeps Back on the consent surface (or wherever came before).
+  useEffect(() => {
+    if (!resolved || member || !previewRequested || !invite) return;
+    startCommunityPreview({
+      entry: bundleToEntry(resolved.bundle),
+      source: { kind: "link", invite, bundle: resolved.bundle },
+    });
+    navigate(`/c/${encodeURIComponent(resolved.communityId)}`, { replace: true });
+    // `invite` is re-parsed each render from the route this effect already keys on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolved, member, previewRequested, navigate]);
 
   // Resolve the bundle even before sign-in, so the consent surface can paint.
   useEffect(() => {
@@ -150,7 +170,8 @@ export function InvitePage() {
     );
   }
 
-  if (!resolved) {
+  // A requested preview opens the community page next; don't flash the consent surface first.
+  if (!resolved || previewRequested) {
     return (
       <>
         <ServerRail />
@@ -164,11 +185,21 @@ export function InvitePage() {
     );
   }
 
+  const signInSlot = user ? undefined : (
+    <JoinButton
+      size="lg"
+      className="h-12 min-w-0 sm:flex-1 clip-corner-lg text-base font-medium"
+    >
+      <FormattedMessage id="invitePage.signInToAccept" defaultMessage="Sign in to accept" />
+    </JoinButton>
+  );
+
   return (
     <>
       <ServerRail />
       <main className="flex flex-1 min-w-0 flex-col bg-background h-full">
         <InviteDetail
+          onPreview={openPreview}
           bundle={resolved.bundle}
           communityId={resolved.communityId}
           name={resolved.name}
@@ -176,16 +207,7 @@ export function InvitePage() {
           declining={false}
           onAccept={handleAccept}
           onDecline={() => navigate("/")}
-          signInSlot={
-            user ? undefined : (
-              <JoinButton
-                size="lg"
-                className="h-12 min-w-0 flex-1 clip-corner-lg text-base font-medium"
-              >
-                <FormattedMessage id="invitePage.signInToAccept" defaultMessage="Sign in to accept" />
-              </JoinButton>
-            )
-          }
+          signInSlot={signInSlot}
         />
       </main>
     </>

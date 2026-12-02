@@ -2,6 +2,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Loader2,
   MailPlus,
   Radio,
@@ -32,11 +33,14 @@ import {
   type ParkedInvite,
 } from "@/concord/hooks/useDirectInvites";
 import { InviteTide } from "@/concord/components/InviteTide";
+import { CommunityAvatar } from "@/concord/components/CommunityAvatar";
+import { communityHue, communityWash } from "@/concord/lib/communityArt";
 import { useGuestbook } from "@/concord/hooks/useGuestbook";
 import { rehydrateCommunity } from "@/concord/lib/communityList";
+import { startCommunityPreview } from "@/concord/lib/communityPreview";
 import { directInviteExpired } from "@/concord/lib/directInvite";
 import type { InviteBundle } from "@/concord/lib/invite";
-import type { Community, ImagePointer } from "@/concord/lib/types";
+import type { Community } from "@/concord/lib/types";
 import { useAuthor } from "@/hooks/useAuthor";
 import { useFollowList } from "@/hooks/useFollowList";
 import { concordInviteReadKey, useReadStateActions } from "@/hooks/useReadState";
@@ -56,62 +60,9 @@ function senderLabel(pubkeyHex: string): string {
   }
 }
 
-/**
- * A stable hue (0-359) from the community id, for fallback artwork. djb2, as in
- * `meshIdentity.ts`.
- */
-function communityHue(id: string): number {
-  let hash = 5381;
-  for (let i = 0; i < id.length; i++) hash = (Math.imul(hash, 33) + id.charCodeAt(i)) >>> 0;
-  return hash % 360;
-}
-
-/** The generated wash behind a community's monogram tile / banner strip. */
-function communityWash(hue: number, strength = 1): string {
-  return (
-    `linear-gradient(135deg, hsl(${hue} 70% 52% / ${0.42 * strength}) 0%,`
-    + ` hsl(${(hue + 48) % 360} 72% 46% / ${0.16 * strength}) 55%,`
-    + ` hsl(${(hue + 96) % 360} 70% 40% / ${0.06 * strength}) 100%)`
-  );
-}
-
 /** Private channels this bundle hands over, read off the bundle (no Control sweep). */
 function channelCount(invite: ParkedInvite): number {
   return Array.isArray(invite.bundle.channels) ? invite.bundle.channels.length : 0;
-}
-
-/** The community icon, decrypted with the invite's key; initial on the wash as fallback. */
-function CommunityAvatar({
-  name,
-  communityId,
-  icon,
-  held = false,
-  className,
-}: {
-  name: string;
-  communityId: string;
-  icon: ImagePointer | undefined;
-  /** A stranger's invite: its art isn't fetched (it is theirs to choose), the wash stands in. */
-  held?: boolean;
-  className?: string;
-}) {
-  const iconUrl = useDecryptedImage(held ? undefined : icon);
-
-  return (
-    <span
-      style={iconUrl ? undefined : { backgroundImage: communityWash(communityHue(communityId)) }}
-      className={cn(
-        "flex shrink-0 items-center justify-center overflow-hidden clip-corner-lg bg-secondary font-bold uppercase leading-none text-foreground/80",
-        className,
-      )}
-    >
-      {iconUrl ? (
-        <img src={iconUrl} alt="" className="size-full object-cover" />
-      ) : (
-        name.trim().charAt(0).toUpperCase() || "·"
-      )}
-    </span>
-  );
 }
 
 /**
@@ -404,6 +355,7 @@ export function InviteDetail({
   onAccept,
   onDecline,
   onBack,
+  onPreview,
   signInSlot,
 }: {
   bundle: InviteBundle;
@@ -423,6 +375,8 @@ export function InviteDetail({
   onDecline: () => void;
   /** The mobile master→list back arrow; omitted where there is no list. */
   onBack?: () => void;
+  /** Look inside without joining (a read-only look at the community page); omitted where there's nothing new to see. */
+  onPreview?: () => void;
   /** Replaces the Accept button when signed out (a sign-in call to action). */
   signInSlot?: React.ReactNode;
 }) {
@@ -717,7 +671,7 @@ export function InviteDetail({
           <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row">
             <Button
               variant="ghost"
-              className="h-12 min-w-0 flex-1 clip-corner-lg text-base"
+              className="h-12 min-w-0 sm:flex-1 clip-corner-lg text-base"
               onClick={onDecline}
               disabled={busy}
             >
@@ -728,9 +682,20 @@ export function InviteDetail({
                 <FormattedMessage id="invitesPage.detail.decline" defaultMessage="Decline" />
               )}
             </Button>
+            {onPreview && !isCatchUp && (
+              <Button
+                variant="secondary"
+                className="h-12 min-w-0 sm:flex-1 clip-corner-lg text-base"
+                onClick={onPreview}
+                disabled={busy || expired}
+              >
+                <Eye className="size-4" />
+                <FormattedMessage id="invitesPage.detail.preview" defaultMessage="Preview" />
+              </Button>
+            )}
             {signInSlot ?? (
               <Button
-                className="h-12 min-w-0 flex-1 clip-corner-lg text-base font-medium"
+                className="h-12 min-w-0 sm:flex-1 clip-corner-lg text-base font-medium"
                 onClick={onAccept}
                 disabled={busy || expired}
               >
@@ -821,6 +786,11 @@ function InboxInviteDetail({
     }
   };
 
+  const handlePreview = () => {
+    startCommunityPreview({ entry: bundleToEntry(invite.bundle), source: { kind: "direct", invite } });
+    navigate(`/c/${encodeURIComponent(invite.communityId)}`);
+  };
+
   return (
     <InviteDetail
       bundle={invite.bundle}
@@ -835,6 +805,8 @@ function InboxInviteDetail({
       onAccept={handleAccept}
       onDecline={handleDecline}
       onBack={onBack}
+      // A stranger's invite opens nothing of theirs until accepted, as its art.
+      onPreview={isRequest ? undefined : handlePreview}
     />
   );
 }
