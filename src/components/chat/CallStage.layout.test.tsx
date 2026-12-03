@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import { Track } from "livekit-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CallStage } from "./CallStage";
+import { CALL_STAGE_SLOT_ATTR, CHAT_RESERVE } from "./callStageLayout";
 import { ScreenShareWatchContext } from "@/contexts/ScreenShareWatchContext";
 import { playScreenShareEndSound, playScreenShareSound } from "@/lib/callSounds";
 
@@ -190,6 +191,29 @@ describe("docked call layout", () => {
     expect(setStageOpen).toHaveBeenCalledWith(false);
   });
 
+  it("draws the docked stage no taller than its chat column leaves room for", () => {
+    vi.mocked(window.matchMedia).mockImplementation(
+      (query: string) => ({ matches: true, media: query, addEventListener: vi.fn(), removeEventListener: vi.fn() }) as unknown as MediaQueryList,
+    );
+    localStorage.setItem("armada:call-stage:docked-height", "700");
+    const column = document.createElement("div");
+    Object.defineProperty(column, "clientHeight", { value: 800 });
+    const slot = document.createElement("div");
+    slot.setAttribute(CALL_STAGE_SLOT_ATTR, "");
+    column.appendChild(slot);
+    document.body.appendChild(column);
+    try {
+      runtime.participants = [local, remote];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="Friend" />, { container: slot });
+      const box = screen.getByRole("separator", { name: "Resize call pane" }).parentElement!;
+      expect(box.style.height).toBe(`${800 - CHAT_RESERVE}px`);
+    } finally {
+      column.remove();
+      localStorage.removeItem("armada:call-stage:docked-height");
+    }
+  });
+
   it("keeps a collapsed stage as the hero, offering to show the video", () => {
     runtime.participants = [local, remote];
     runtime.tracks = [camera(remote)];
@@ -242,6 +266,221 @@ describe("docked call layout", () => {
     render(<CallStage open callLabel="#general" />);
     expect(screen.getAllByTestId("video-track")).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: /Watch stream/ })[0]).toBeInTheDocument();
+  });
+
+  it("lets a sharer's stream stand in for their avatar card", () => {
+    const sharer = {
+      ...participant("sharer", false),
+      getTrackPublication: (source: Track.Source) => (source === Track.Source.ScreenShare ? {} : undefined),
+    };
+    runtime.participants = [local, remote, sharer];
+    runtime.tracks = [
+      camera(remote),
+      { participant: sharer, source: Track.Source.ScreenShare, publication: { track: {}, isMuted: false, trackSid: "ss" } },
+    ];
+    render(<CallStage open callLabel="#general" />);
+    // The camera's nameplate and the stream tile's name: no third "Friend" card for the sharer.
+    expect(screen.getAllByText("Friend")).toHaveLength(2);
+  });
+
+  describe("a sharer's camera", () => {
+    const sharerWith = (cameraMuted: boolean) => {
+      const sharer = {
+        ...participant("sharer", false),
+        getTrackPublication: (source: Track.Source) => (source === Track.Source.ScreenShare ? {} : undefined),
+      };
+      const cam = camera(sharer);
+      cam.publication.isMuted = cameraMuted;
+      runtime.participants = [local, remote, sharer];
+      runtime.tracks = [
+        camera(remote),
+        cam,
+        { participant: sharer, source: Track.Source.ScreenShare, publication: { track: {}, isMuted: false, trackSid: "ss" } },
+      ];
+    };
+
+    it("gives its card to the share when the camera is off", () => {
+      sharerWith(true);
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByText("Friend")).toHaveLength(2);
+    });
+
+    it("keeps its own card beside the share when the camera is on", () => {
+      sharerWith(false);
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByText("Friend")).toHaveLength(3);
+    });
+  });
+
+  describe("hiding participants without video", () => {
+    const desktop = () =>
+      vi.mocked(window.matchMedia).mockImplementation(
+        (query: string) => ({ matches: true, media: query, addEventListener: vi.fn(), removeEventListener: vi.fn() }) as unknown as MediaQueryList,
+      );
+    const third = participant("third", false);
+
+    afterEach(() => localStorage.removeItem("armada:call-stage:hide-non-video"));
+
+    it("drops cards without video on request and offers to bring them back", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getByText(/\(you\)/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Hide participants without video" }));
+      expect(screen.queryByText(/\(you\)/)).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("video-track")).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Show all participants" }));
+      expect(screen.getByText(/\(you\)/)).toBeInTheDocument();
+    });
+
+    const ownScreen = () => ({
+      participant: local,
+      source: Track.Source.ScreenShare,
+      publication: { track: {}, isMuted: false, trackSid: "own-ss" },
+    });
+
+    it("offers no toggle while our own screen share is the only video", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [ownScreen()];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByText("Friend")).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: /without video/ })).not.toBeInTheDocument();
+    });
+
+    it("keeps our own screen share when hiding beside someone else's video", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [ownScreen(), camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      fireEvent.click(screen.getByRole("button", { name: "Hide participants without video" }));
+      expect(screen.getAllByTestId("video-track")).toHaveLength(2);
+      expect(screen.getAllByText("Friend")).toHaveLength(1);
+    });
+
+    it("treats a camera that was turned off as a card without video", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      const cameraOff = camera(remote);
+      cameraOff.publication.isMuted = true;
+      runtime.tracks = [camera(third), cameraOff];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByText("Friend")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Hide participants without video" }));
+      expect(screen.getAllByText("Friend")).toHaveLength(1);
+    });
+
+    it("hides our own screen share from us on request, and brings it back", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [ownScreen(), camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByTestId("video-track")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Hide my screen share" }));
+      expect(screen.getAllByTestId("video-track")).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Show my screen share" }));
+      expect(screen.getAllByTestId("video-track")).toHaveLength(2);
+    });
+
+    it("gives our card back while our own share is hidden from us", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [ownScreen(), camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getByText(/\(you\)/)).toHaveTextContent("Me's screen (you)");
+      fireEvent.click(screen.getByRole("button", { name: "Hide my screen share" }));
+      expect(screen.getByText(/\(you\)/)).toHaveTextContent("Me (you)");
+    });
+
+    it("keeps us on our own stage when we share alone and hide it", () => {
+      desktop();
+      runtime.participants = [local];
+      runtime.tracks = [ownScreen()];
+      render(<CallStage open callLabel="#general" />);
+      fireEvent.click(screen.getByRole("button", { name: "Hide my screen share" }));
+      expect(screen.queryAllByTestId("video-track")).toHaveLength(0);
+      expect(screen.getByText(/\(you\)/)).toBeInTheDocument();
+    });
+
+    it("shows our own share again in the next call", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [ownScreen()];
+      const first = render(<CallStage open callLabel="#general" />);
+      fireEvent.click(screen.getByRole("button", { name: "Hide my screen share" }));
+      expect(screen.queryAllByTestId("video-track")).toHaveLength(0);
+      first.unmount();
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.getAllByTestId("video-track")).toHaveLength(1);
+    });
+
+    it("offers no own-share option when we are not sharing", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.queryByRole("button", { name: /my screen share/ })).not.toBeInTheDocument();
+    });
+
+    it("remembers the choice on this device", () => {
+      desktop();
+      localStorage.setItem("armada:call-stage:hide-non-video", "true");
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.queryByText(/\(you\)/)).not.toBeInTheDocument();
+    });
+
+    it("offers no toggle while only our own camera is on", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(local)];
+      render(<CallStage open callLabel="#general" />);
+      expect(screen.queryByRole("button", { name: /without video/ })).not.toBeInTheDocument();
+    });
+
+    it("offers no toggle in a 1:1 call, which already leaves out our own camera-off tile", () => {
+      desktop();
+      runtime.participants = [local, remote];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="Friend" />);
+      expect(screen.queryByRole("button", { name: /without video/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "People in this call" })).not.toBeInTheDocument();
+    });
+
+    it("lists everyone in the call from the count chip, hidden or not", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      fireEvent.click(screen.getByRole("button", { name: "Hide participants without video" }));
+      fireEvent.click(screen.getByRole("button", { name: "People in this call" }));
+      const list = within(screen.getByRole("dialog")).getByRole("list");
+      expect(within(list).getAllByRole("listitem")).toHaveLength(3);
+      expect(within(list).getByText(/\(you\)/)).toBeInTheDocument();
+    });
+
+    const mouseOver = (el: Element) => {
+      // jsdom drops pointerType from the init dict; React derives enter from pointerover.
+      const over = createEvent.pointerOver(el);
+      Object.defineProperty(over, "pointerType", { value: "mouse" });
+      fireEvent(el, over);
+    };
+
+    it("pins the roster open on a click after a hover opened it, and closes on the next", () => {
+      desktop();
+      runtime.participants = [local, remote, third];
+      runtime.tracks = [camera(remote)];
+      render(<CallStage open callLabel="#general" />);
+      const chip = screen.getByRole("button", { name: "People in this call" });
+      mouseOver(chip);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      fireEvent.click(chip);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      fireEvent.click(chip);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
   });
 
   it("insets our camera in a 1:1 video call", () => {

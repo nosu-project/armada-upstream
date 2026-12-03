@@ -779,17 +779,20 @@ async function measureIdle(page, cdp, seconds) {
   const t = Date.now();
   // Whole-process CPU per 30s slice: shows whether background work winds down.
   const series = [];
+  // Event listeners per 30s slice: a count that climbs while nothing happens is a leak.
+  const listenerSeries = [a.JSEventListeners];
   let prev = pa;
   for (let left = seconds * 1000; left > 0; left -= 30_000) {
     const step = Math.min(30_000, left);
     await page.waitForTimeout(step);
     const now = processCpuSec();
     series.push(processCost(prev, now, step / 1000)?.totalPct);
+    listenerSeries.push((await metrics(cdp)).JSEventListeners);
     prev = now;
   }
   const b = await metrics(cdp);
   const wall = (Date.now() - t) / 1000;
-  return { ...cost(a, b, wall), processPct: processCost(pa, processCpuSec(), wall), processPctPer30s: series, heapFloorMB: await heapFloorMB(cdp) };
+  return { ...cost(a, b, wall), processPct: processCost(pa, processCpuSec(), wall), processPctPer30s: series, listenersPer30s: listenerSeries, heapFloorMB: await heapFloorMB(cdp) };
 }
 
 /** Router navigation without a reload: what clicking a conversation does. */
@@ -1959,6 +1962,9 @@ try {
         for (const e of list.getEntries()) window.__busy.push([Math.round(e.startTime), Math.round(e.duration)]);
       }).observe({ type: "longtask", buffered: false });
     });
+    // With --heap-snapshot: the heap before the walk, to diff against after it.
+    const heapFloorBeforeMB = await heapFloorMB(cdp);
+    if (flag("heap-snapshot")) await writeHeapSnapshot(cdp, "concord-walk-before.heapsnapshot");
     await resetCounters(page);
     const a = await metrics(cdp);
     const t = Date.now();
@@ -1973,7 +1979,12 @@ try {
     // Read after that forced GC: `after.listeners` still counts collectable abort and request listeners.
     const listenersAfterGc = (await metrics(cdp)).JSEventListeners;
     // What the walk left retained, for DevTools → Memory → load.
-    if (flag("heap-snapshot")) await writeHeapSnapshot(cdp, "concord-walk.heapsnapshot");
+    if (flag("heap-snapshot")) {
+      await writeHeapSnapshot(cdp, "concord-walk.heapsnapshot");
+      const diff = runHeapDiff("concord-walk-before.heapsnapshot", "concord-walk.heapsnapshot", "concord-walk-diff");
+      if (diff && !diff.error) console.log(`\n${formatDiff(diff).split("\n").slice(0, 80).join("\n")}\n(full: perf-reports/concord-walk-diff.txt)`);
+      else if (diff?.error) console.log(`heap diff failed: ${diff.error}`);
+    }
     // Read the coverage from the seed page, which bundles the store's readers.
     await page.goto("/e2e/concordSeed.html");
     await page.waitForFunction(() => Boolean(window.__armadaConcordCoverage), null, { timeout: 60_000 });
@@ -1983,6 +1994,7 @@ try {
       hot,
       cost: cost(a, b, (Date.now() - t) / 1000),
       after,
+      heapFloorBeforeMB,
       heapFloorAfterMB,
       listenersAfterGc,
       longTasks: {

@@ -14,6 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Eye,
   EyeOff,
   Fullscreen,
   Hand,
@@ -23,6 +24,7 @@ import {
   MicOff,
   Monitor,
   ScreenShare,
+  ScreenShareOff,
   Shrink,
   Video,
 } from "lucide-react";
@@ -33,6 +35,8 @@ import { createPortal } from "react-dom";
 
 import { DisplayName } from "@/components/DisplayName";
 import { UserAvatar } from "@/components/UserAvatar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useLocalStorage } from "@/hooks/useLocalStorage";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -70,7 +74,16 @@ import { useCallSignals } from "@/contexts/CallSignalsContext";
 import type { VoiceReactionEntry } from "@/concord/lib/voice";
 import { useVoiceIdentity } from "@/contexts/VoiceIdentityContext";
 import { useIrohPeers, type P2pPeerView } from "@/lib/irohVoice/peers";
-import { fitGrid, heroSize, useElementSize, type HeroSize } from "@/components/chat/callStageLayout";
+import {
+  DOCKED_MIN,
+  dockedHeightFor,
+  filterNonVideoTiles,
+  fitGrid,
+  heroSize,
+  useElementSize,
+  useColumnShare,
+  type HeroSize,
+} from "@/components/chat/callStageLayout";
 import { useScopedDisplayName } from "@/hooks/useScopedDisplayName";
 import { playScreenShareEndSound, playScreenShareSound } from "@/lib/callSounds";
 import { pickVisible, type CallActivity } from "@/lib/callRanking";
@@ -94,6 +107,9 @@ function participantTileKey(participant: Participant): string {
 }
 
 const LOCAL_HEVC_SCREEN_SHARE_KEY = "local:hevc-screen-share";
+
+/** Per-device: hide the cards of people not showing video while someone is. */
+const HIDE_NON_VIDEO_KEY = "armada:call-stage:hide-non-video";
 
 const FULLSCREEN_CONTROLS_IDLE_MS = 3_000;
 
@@ -558,6 +574,11 @@ function StageReactions({ containerRef }: { containerRef: React.RefObject<HTMLEl
   );
 }
 
+/** A live track; turning video off mutes it before the publication clears. */
+function trackShowsVideo(trackRef: TrackReference): boolean {
+  return Boolean(trackRef.publication?.track) && !trackRef.publication?.isMuted;
+}
+
 function VideoTile({
   trackRef,
   isSpeaking,
@@ -592,7 +613,7 @@ function VideoTile({
     : undefined;
   // Avatar unless there's a LIVE track: turning video off mutes the track
   // before the publication clears, which would render a black tile.
-  const hasVideo = Boolean(trackRef.publication?.track) && !trackRef.publication?.isMuted;
+  const hasVideo = trackShowsVideo(trackRef);
   const isLocal = participant.isLocal;
   const { streamingPubkeys } = useVoiceActivity();
   const streaming = !isScreenShare && verified && streamingPubkeys.has(pubkey);
@@ -966,9 +987,9 @@ function StreamInviteTile({ participant, owner }: { participant: Participant; ow
       <button
         type="button"
         onClick={() => watch(owner)}
-        className="relative inline-flex items-center gap-1.5 rounded-md bg-primary px-3 h-8 touch:h-11 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition-colors"
+        className="relative inline-flex max-w-[calc(100%-1.5rem)] items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1 min-h-8 touch:min-h-11 text-center text-sm font-medium leading-tight text-primary-foreground hover:bg-primary/90 transition-colors"
       >
-        <ScreenShare className="size-4" />
+        <ScreenShare className="size-4 shrink-0" />
         <FormattedMessage id="callStage.watchStream" defaultMessage="Watch stream" />
       </button>
     </div>
@@ -1720,7 +1741,7 @@ function CallHero({
   const backdrop = backdropPubkey && (
     <>
       <HeroBackdrop pubkey={backdropPubkey} />
-      <div className="absolute inset-0 bg-chrome-deep/60" />
+      <div className="absolute inset-0 bg-[hsl(var(--chrome-deep)/0.6)]" />
     </>
   );
 
@@ -1771,27 +1792,24 @@ function CallHero({
 
 /** localStorage key + bounds for the drag-resizable docked stage height (px). */
 const DOCKED_HEIGHT_KEY = "armada:call-stage:docked-height";
-const DOCKED_MIN = 220;
 
+/** Ceiling until the chat column is measured. */
 function dockedMax(): number {
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
   return Math.max(DOCKED_MIN, Math.round(vh * 0.85));
 }
 
-function clampDocked(px: number): number {
-  return Math.min(Math.max(px, DOCKED_MIN), dockedMax());
-}
-
+/** Only floored: the column clamp happens at render, so a big-window preference survives a small one. */
 function loadDockedHeight(): number {
   try {
     const raw = localStorage.getItem(DOCKED_HEIGHT_KEY);
     const n = raw ? parseFloat(raw) : NaN;
-    if (Number.isFinite(n)) return clampDocked(n);
+    if (Number.isFinite(n)) return Math.max(n, DOCKED_MIN);
   } catch {
     // ignore malformed/blocked storage
   }
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  return clampDocked(Math.round(vh * 0.42));
+  return Math.max(Math.round(vh * 0.42), DOCKED_MIN);
 }
 
 function saveDockedHeight(px: number): void {
@@ -1800,6 +1818,159 @@ function saveDockedHeight(px: number): void {
   } catch {
     // ignore quota/private-mode failures
   }
+}
+
+/** One person in the roster popover. */
+function RosterRow({ participant, speaking }: { participant: Participant; speaking: boolean }) {
+  const { pubkey, displayName, verified, metadata, imeta } = useTileDisplayName(participant);
+  const row = (
+    <li className="flex items-center gap-2 py-1">
+      <UserAvatar
+        pubkey={pubkey}
+        metadata={metadata}
+        imeta={imeta?.picture}
+        name={displayName}
+        speaking={speaking}
+        className="size-6"
+        fallbackClassName="text-[10px]"
+      />
+      <span className="min-w-0 flex-1 truncate text-sm">
+        <DisplayName pubkey={verified ? pubkey : undefined} name={displayName} />
+        {participant.isLocal && " (you)"}
+      </span>
+      {!participant.isMicrophoneEnabled && <MicOff className="size-3.5 shrink-0 text-destructive" />}
+    </li>
+  );
+  // Same menu as the tile's, so a hidden card doesn't cost the volume control.
+  return participant.isLocal ? (
+    row
+  ) : (
+    <VoiceUserContextMenu pubkey={pubkey} displayName={displayName} verified={verified}>
+      {row}
+    </VoiceUserContextMenu>
+  );
+}
+
+/** A member reached peer to peer, in the roster popover. */
+function RosterP2pRow({ peer }: { peer: P2pPeerView }) {
+  const metadata = useAuthor(peer.pubkey).data?.metadata;
+  const name = useScopedDisplayName(peer.pubkey, metadata);
+  const row = (
+    <li className="flex items-center gap-2 py-1">
+      <UserAvatar
+        pubkey={peer.pubkey}
+        metadata={metadata}
+        name={name}
+        speaking={peer.speaking}
+        className="size-6"
+        fallbackClassName="text-[10px]"
+      />
+      <span className="min-w-0 flex-1 truncate text-sm">
+        <DisplayName pubkey={peer.pubkey} name={name} />
+      </span>
+      {peer.muted && <MicOff className="size-3.5 shrink-0 text-destructive" />}
+    </li>
+  );
+  return (
+    <VoiceUserContextMenu pubkey={peer.pubkey} displayName={name} verified>
+      {row}
+    </VoiceUserContextMenu>
+  );
+}
+
+const ROSTER_HOVER_CLOSE_MS = 150;
+
+/**
+ * The "N in call" chip, opening everyone in the call. A mouse hovers it open; a tap or
+ * click toggles it, since touch has no hover. It never takes focus, so the chat keeps typing.
+ */
+function CallRosterChip({
+  count,
+  people,
+  p2pPeers,
+  speakingIds,
+  portalContainer,
+}: {
+  count: number;
+  people: readonly Participant[];
+  p2pPeers: readonly P2pPeerView[];
+  speakingIds: ReadonlySet<string>;
+  portalContainer?: HTMLElement;
+}) {
+  const intl = useIntl();
+  const inheritedPortalContainer = usePortalContainer();
+  const [open, setOpen] = useState(false);
+  const closeTimer = useRef<number | null>(null);
+  const cancelClose = useCallback(() => {
+    if (closeTimer.current === null) return;
+    window.clearTimeout(closeTimer.current);
+    closeTimer.current = null;
+  }, []);
+  useEffect(() => cancelClose, [cancelClose]);
+  // Open from a hover: the click that follows pins it rather than toggling it shut.
+  const hoverOpened = useRef(false);
+  const pinned = useRef(false);
+  const changeOpen = (next: boolean) => {
+    if (!next) {
+      hoverOpened.current = false;
+      pinned.current = false;
+    }
+    setOpen(next);
+  };
+  const hoverOpen = (e: React.PointerEvent) => {
+    if (e.pointerType !== "mouse") return;
+    cancelClose();
+    if (!open) hoverOpened.current = true;
+    setOpen(true);
+  };
+  const hoverClose = (e: React.PointerEvent) => {
+    if (e.pointerType !== "mouse" || pinned.current) return;
+    cancelClose();
+    closeTimer.current = window.setTimeout(() => changeOpen(false), ROSTER_HOVER_CLOSE_MS);
+  };
+  const pinHoverOpen = (e: React.MouseEvent) => {
+    if (!open || !hoverOpened.current) return;
+    // Radix's trigger skips its toggle for a prevented click.
+    e.preventDefault();
+    cancelClose();
+    hoverOpened.current = false;
+    pinned.current = true;
+  };
+  return (
+    <PortalContainerProvider value={portalContainer ?? inheritedPortalContainer}>
+      <Popover open={open} onOpenChange={changeOpen}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            aria-label={intl.formatMessage({ id: "callStage.roster", defaultMessage: "People in this call" })}
+            onPointerEnter={hoverOpen}
+            onPointerLeave={hoverClose}
+            onClick={pinHoverOpen}
+            className="shrink-0 rounded-md px-1.5 py-0.5 touch:py-2 text-xs tabular-nums text-muted-foreground hover:text-foreground hover:bg-foreground/10"
+          >
+            <FormattedMessage id="callStage.inCall" defaultMessage="{count} in call" values={{ count }} />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="end"
+          className="w-60 p-2"
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          onCloseAutoFocus={(e) => e.preventDefault()}
+          onPointerEnter={cancelClose}
+          onPointerLeave={hoverClose}
+        >
+          <ul className="max-h-64 overflow-y-auto">
+            {people.map((p) => (
+              <RosterRow key={p.identity} participant={p} speaking={speakingIds.has(p.identity)} />
+            ))}
+            {p2pPeers.map((peer) => (
+              <RosterP2pRow key={peer.pubkey} peer={peer} />
+            ))}
+          </ul>
+        </PopoverContent>
+      </Popover>
+    </PortalContainerProvider>
+  );
 }
 
 /**
@@ -1870,7 +2041,36 @@ export function CallStage({
   }
   const unwatchedStreams = [...streamOwners].filter(([owner]) => !watching.has(owner));
 
-  // Everyone gets exactly one camera or avatar tile; screenshares are extra.
+  // Everyone gets one camera or avatar tile, except a sharer: their share stands
+  // in for the card. A screenshare is otherwise an extra tile. Our own share hidden
+  // from us stands in for nothing, so our card comes back.
+  // Not remembered: a later share would otherwise start with no preview to show it is live.
+  const [hideOwnShare, setHideOwnShare] = useState(false);
+  const sharerIdentities = new Set<string>();
+  for (const t of videoTracks) {
+    if (t.source !== Track.Source.ScreenShare || (hideOwnShare && t.participant.isLocal)) continue;
+    sharerIdentities.add(t.participant.identity);
+  }
+  for (const [, p] of unwatchedStreams) sharerIdentities.add(p.identity);
+  if (localHevcPreview && !hideOwnShare) {
+    const localIdentityId = participants.find((p) => p.isLocal)?.identity;
+    if (localIdentityId) sharerIdentities.add(localIdentityId);
+  }
+  const sharerPubkeys = new Set<string>();
+  for (const identity of sharerIdentities) {
+    const resolved = resolveIdentity(identity);
+    if (resolved.verified) sharerPubkeys.add(resolved.pubkey);
+  }
+  // A sharer's camera that is off gives its card to the share; a camera that is
+  // on keeps its own card beside it.
+  const tileVideoTracks = videoTracks.filter((track) => {
+    if (track.source !== Track.Source.Camera || trackShowsVideo(track)) return true;
+    const owner = resolveIdentity(track.participant.identity);
+    return !(
+      sharerIdentities.has(track.participant.identity) ||
+      (owner.verified && sharerPubkeys.has(owner.pubkey))
+    );
+  });
   const withCamera = new Set(
     videoTracks.filter((t) => t.source === Track.Source.Camera).map((t) => t.participant.identity),
   );
@@ -1887,13 +2087,16 @@ export function CallStage({
     .filter((participant) => {
       if (
         isHevcScreenShareParticipant(participant, resolveIdentity) ||
-        withCamera.has(participant.identity)
+        withCamera.has(participant.identity) ||
+        sharerIdentities.has(participant.identity)
       ) {
         return false;
       }
       const identity = resolveIdentity(participant.identity);
       if (!identity.verified) return true;
-      if (cameraPubkeys.has(identity.pubkey) || avatarPubkeys.has(identity.pubkey)) return false;
+      if (cameraPubkeys.has(identity.pubkey) || sharerPubkeys.has(identity.pubkey) || avatarPubkeys.has(identity.pubkey)) {
+        return false;
+      }
       avatarPubkeys.add(identity.pubkey);
       return true;
     });
@@ -1965,12 +2168,23 @@ export function CallStage({
     if (Date.now() - joinedAt.current <= JOIN_VIDEO_EXPAND_WINDOW_MS) setStageOpen(true);
   }, [hasVideoTracks, setStageOpen]);
 
-  const tiles = useMemo(() => {
+  const allTiles = useMemo(() => {
     // `large`: the tile has the stage to itself (a bigger avatar) without being focused.
-    const list: { key: string; render: (focused: boolean, large?: boolean) => React.ReactNode }[] = [];
+    // `video`: it shows (or offers) someone's video; `self`: our own camera or avatar
+    // card; `ownShare`: our own screen share preview.
+    const list: {
+      key: string;
+      video: boolean;
+      self: boolean;
+      ownShare: boolean;
+      render: (focused: boolean, large?: boolean) => React.ReactNode;
+    }[] = [];
     if (localHevcPreview && hevcScreenShare) {
       list.push({
         key: LOCAL_HEVC_SCREEN_SHARE_KEY,
+        video: true,
+        self: false,
+        ownShare: true,
         render: (focused) => (
           <LocalHevcScreenShareTile
             track={localHevcPreview}
@@ -1986,10 +2200,13 @@ export function CallStage({
         ),
       });
     }
-    for (const trackRef of videoTracks) {
+    for (const trackRef of tileVideoTracks) {
       const key = trackTileKey(trackRef);
       list.push({
         key,
+        video: trackShowsVideo(trackRef),
+        self: trackRef.participant.isLocal && trackRef.source !== Track.Source.ScreenShare,
+        ownShare: trackRef.participant.isLocal && trackRef.source === Track.Source.ScreenShare,
         render: (focused, large) => (
           <VideoTile
             trackRef={trackRef}
@@ -2004,17 +2221,24 @@ export function CallStage({
     for (const [owner, p] of unwatchedStreams) {
       list.push({
         key: `${owner}:stream-invite`,
+        video: true,
+        self: false,
+        ownShare: false,
         render: () => <StreamInviteTile participant={p} owner={owner} />,
       });
     }
     for (const peer of p2pPeers) {
       for (const kind of ["camera", "screen"] as const) {
         const track = peer[kind];
-        // Everyone has one camera-or-avatar tile; a screen is extra.
+        // One camera-or-avatar tile each; a screen is extra, and stands in for the avatar.
         if (kind === "screen" && !track) continue;
+        if (kind === "camera" && !track && peer.screen) continue;
         const key = `p2p:${peer.pubkey}:${track ? kind : "avatar"}`;
         list.push({
           key,
+          video: Boolean(track),
+          self: false,
+          ownShare: false,
           render: (focused, large) => (
             <P2pTile
               pubkey={peer.pubkey}
@@ -2034,6 +2258,9 @@ export function CallStage({
       const key = participantTileKey(p);
       list.push({
         key,
+        video: false,
+        self: p.isLocal,
+        ownShare: false,
         render: (focused, large) => (
           <AvatarTile
             participant={p}
@@ -2047,7 +2274,7 @@ export function CallStage({
     }
     return list;
   }, [
-    videoTracks,
+    tileVideoTracks,
     unwatchedStreams,
     avatarOnly,
     speakingIds,
@@ -2056,6 +2283,18 @@ export function CallStage({
     endToEndEncrypted,
     p2pPeers,
   ]);
+
+  // 1:1 is already a conversation, not a grid: our own camera-off tile is left out.
+  const oneOnOneStage = participantCount === 2 && screenShareKeys.length === 0 && allTiles.length <= 2;
+  const [hideNonVideo, setHideNonVideo] = useLocalStorage(HIDE_NON_VIDEO_KEY, false);
+  const sharingOwnScreen = allTiles.some((t) => t.ownShare);
+  const { tiles, canHide } = useMemo(() => {
+    const shown = hideOwnShare ? allTiles.filter((t) => !t.ownShare) : allTiles;
+    const filtered = filterNonVideoTiles(shown, hideNonVideo && !oneOnOneStage);
+    return { tiles: filtered.tiles, canHide: filtered.canHide && !oneOnOneStage };
+  }, [allTiles, hideNonVideo, hideOwnShare, oneOnOneStage]);
+  const hidingNonVideo = hideNonVideo && canHide;
+  const hidingOwnShare = hideOwnShare && sharingOwnScreen;
 
   // Focused tile gone: back to the grid.
   useEffect(() => {
@@ -2137,13 +2376,18 @@ export function CallStage({
   );
   const selectedShareParticipant = selectedShareTrackRef?.participant ?? null;
 
-  // Persisted; clamped to [DOCKED_MIN, ~85vh].
-  const [dockedHeight, setDockedHeight] = useState(() => loadDockedHeight());
+  // `dockedPref` is persisted; `dockedHeight` is that clamped to the chat column.
+  const [dockedPref, setDockedPref] = useState(() => loadDockedHeight());
+  const [dockedBoxRef, share] = useColumnShare<HTMLDivElement>();
+  const shareRef = useRef(share);
+  shareRef.current = share;
+  const dockedHeight = dockedHeightFor(dockedPref, share.columnHeight, dockedMax(), share.appHeight);
   const dockedResize = useRef<{ startY: number; startH: number; pointerId: number } | null>(null);
   const onDockedResizeMove = useCallback((e: PointerEvent) => {
     const a = dockedResize.current;
     if (!a || e.pointerId !== a.pointerId) return;
-    setDockedHeight(clampDocked(a.startH + (e.clientY - a.startY)));
+    const { columnHeight, appHeight } = shareRef.current;
+    setDockedPref(dockedHeightFor(a.startH + (e.clientY - a.startY), columnHeight, dockedMax(), appHeight));
   }, []);
   const endDockedResize = useCallback(
     (e: PointerEvent) => {
@@ -2153,7 +2397,7 @@ export function CallStage({
       window.removeEventListener("pointermove", onDockedResizeMove);
       window.removeEventListener("pointerup", endDockedResize);
       window.removeEventListener("pointercancel", endDockedResize);
-      setDockedHeight((h) => {
+      setDockedPref((h) => {
         saveDockedHeight(h);
         return h;
       });
@@ -2223,7 +2467,7 @@ export function CallStage({
   const isLocalTile = (key: string) =>
     localIdentity !== undefined && key.startsWith(`${localIdentity}:`);
   const oneOnOne =
-    participantCount === 2 && screenShareKeys.length === 0 && tiles.length <= 2
+    oneOnOneStage
       ? {
           remote: tiles.find((t) => !isLocalTile(t.key)),
           self: tiles.find((t) => t.key === `${localIdentity}:${Track.Source.Camera}`),
@@ -2254,10 +2498,53 @@ export function CallStage({
           <FormattedMessage id="callStage.showAll" defaultMessage="Show all" />
         </button>
       )}
-      {participantCount > 2 && (
-        <span className="text-xs text-muted-foreground tabular-nums shrink-0">
-          <FormattedMessage id="callStage.inCall" defaultMessage="{count} in call" values={{ count: participantCount }} />
-        </span>
+      {(participantCount > 2 || hidingNonVideo) && (
+        <CallRosterChip
+          count={participantCount}
+          people={roster}
+          p2pPeers={p2pPeers}
+          speakingIds={speakingIds}
+          // In theater the popover lives inside the dialog, so the idle auto-hide sees it open.
+          portalContainer={theater ? theaterEl ?? undefined : undefined}
+        />
+      )}
+      {sharingOwnScreen && (
+        <button
+          type="button"
+          aria-label={
+            hidingOwnShare
+              ? intl.formatMessage({ id: "callStage.showOwnShare", defaultMessage: "Show my screen share" })
+              : intl.formatMessage({ id: "callStage.hideOwnShare", defaultMessage: "Hide my screen share" })
+          }
+          title={
+            hidingOwnShare
+              ? intl.formatMessage({ id: "callStage.showOwnShare", defaultMessage: "Show my screen share" })
+              : intl.formatMessage({ id: "callStage.hideOwnShare", defaultMessage: "Hide my screen share" })
+          }
+          className="shrink-0 rounded-md p-1 touch:p-2.5 text-muted-foreground hover:text-foreground hover:bg-foreground/10"
+          onClick={() => setHideOwnShare((hide) => !hide)}
+        >
+          {hidingOwnShare ? <ScreenShare className="size-4" /> : <ScreenShareOff className="size-4" />}
+        </button>
+      )}
+      {canHide && (
+        <button
+          type="button"
+          aria-label={
+            hidingNonVideo
+              ? intl.formatMessage({ id: "callStage.showNonVideo", defaultMessage: "Show all participants" })
+              : intl.formatMessage({ id: "callStage.hideNonVideo", defaultMessage: "Hide participants without video" })
+          }
+          title={
+            hidingNonVideo
+              ? intl.formatMessage({ id: "callStage.showNonVideo", defaultMessage: "Show all participants" })
+              : intl.formatMessage({ id: "callStage.hideNonVideo", defaultMessage: "Hide participants without video" })
+          }
+          className="shrink-0 rounded-md p-1 touch:p-2.5 text-muted-foreground hover:text-foreground hover:bg-foreground/10"
+          onClick={() => setHideNonVideo((hide) => !hide)}
+        >
+          {hidingNonVideo ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+        </button>
       )}
       <button
         type="button"
@@ -2488,6 +2775,7 @@ export function CallStage({
 
   return (
     <div
+      ref={dockedBoxRef}
       className={cn(
         "shrink-0 mx-gutter mt-stack overflow-hidden ease-out animate-in fade-in-0 duration-200",
         // No transition while dragging (it would lag the pointer).

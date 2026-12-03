@@ -17,6 +17,7 @@ import {
   type RsvpTally,
 } from "@/lib/calendar";
 import { cn } from "@/lib/utils";
+import { EMBED_CARD } from "@/components/chat/embedCard";
 
 function AttendeeAvatars({ pubkeys, max = 5 }: { pubkeys: string[]; max?: number }) {
   const shown = pubkeys.slice(0, max);
@@ -158,7 +159,7 @@ function RsvpButton({
       disabled={disabled}
       aria-pressed={active}
       className={cn(
-        "flex items-center justify-center gap-1.5 clip-corner-lg px-2 py-2 text-xs font-medium transition-colors disabled:opacity-60",
+        "flex items-center justify-center gap-1.5 clip-corner-lg px-2 py-2 touch:min-h-11 text-xs font-medium transition-colors disabled:opacity-60",
         active ? toneActive : toneIdle,
       )}
     >
@@ -186,7 +187,7 @@ export function CalendarEventMessageCard({
 }: CalendarEventMessageCardProps) {
   const past = !isUpcoming(event);
   return (
-    <div className="max-w-md clip-hairline-lg [--edge:var(--border)/0.5] [--fill:var(--secondary)/0.2] [--fill-hover:var(--secondary)/0.2] px-3 py-2.5 my-1.5 space-y-2.5">
+    <div className={cn("max-w-md px-3 py-2.5 my-1.5 space-y-2.5", EMBED_CARD)}>
       <div className="flex items-start gap-3">
         <div
           className={cn(
@@ -295,7 +296,7 @@ export function EventDetailDialog({ calendar, event, open, onOpenChange }: Event
             </div>
           )}
 
-          <div className="border-t border-border/60 pt-4">
+          <div className="border-t border-chrome pt-4">
             <RsvpControls
               tally={calendar.rsvpsFor(event)}
               canRsvp={calendar.canRsvp}

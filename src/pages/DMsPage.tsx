@@ -21,8 +21,13 @@ import { MessageRow } from "@/components/chat/MessageRow";
 import { MessageTimeline } from "@/components/chat/MessageTimeline";
 import { useTimelineFocus } from "@/hooks/useTimelineFocus";
 import { TypingIndicator } from "@/components/chat/TypingIndicator";
-import { LoginArea } from "@/components/auth/LoginArea";
+import { AccountBar } from "@/components/auth/AccountBar";
 import { ServerRail } from "@/components/layout/ServerRail";
+import { MeshPane, type MeshView } from "@/components/mesh/MeshPane";
+import { InviteListRow, MeshDmRow, NearbyRow, type MeshDmEntry, type MessagesExtras } from "@/components/messages/MessagesExtraRows";
+import { InboxInviteDetail } from "@/concord/components/InviteDetail";
+import { useInviteInbox, type InviteInboxItem } from "@/concord/hooks/useDirectInvites";
+import { useMeshTransport } from "@/hooks/useMeshTransport";
 import { VoicePresence } from "@/components/VoicePresence";
 import { BotPill } from "@/components/BotPill";
 import { UltraPill } from "@/components/UltraPill";
@@ -102,7 +107,7 @@ import { useDmCall } from "@/contexts/DmCallContext";
 import { useDmCallReach } from "@/hooks/useDmCallReach";
 import { useTypedRecently } from "@/hooks/useTypedRecently";
 import { useFollowSearch, useSearchProfiles, type SearchProfile } from "@/hooks/useSearchProfiles";
-import { dmReadKey, useReadStateActions } from "@/hooks/useReadState";
+import { concordInviteReadKey, dmReadKey, useReadStampsSig, useReadStateActions } from "@/hooks/useReadState";
 import { usePageCovered } from "@/lib/settingsOverlay";
 import { useNotifLevels, dmScopeKey, type NotifLevel } from "@/hooks/useNotifLevels";
 import { MuteDropdownItems } from "@/components/MuteMenu";
@@ -124,7 +129,7 @@ import { ComposerBoundsProvider } from "@/contexts/ComposerBoundsContext";
 import { dmRouteParam, parseDmRouteParam } from "@/lib/dmConversation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { forwardableTags } from "@/lib/forwardMessage";
-import { chatRoute, parseChatRoute, type ChatRoute } from "@/lib/routes";
+import { chatRoute, inviteRoute, nearbyRoute, parseChatRoute, type ChatRoute } from "@/lib/routes";
 import { markBootPainted } from "@/lib/bootGate";
 import { usePerfMilestone } from "@/hooks/usePerfMilestone";
 import { stashShare } from "@/lib/shareTarget";
@@ -146,6 +151,8 @@ import type { NostrRumor } from "@/lib/nostrRumor";
 import type { DmConversationLatest } from "@/lib/dmConversationIndex";
 import { parseProfileImeta, type ProfileImeta } from "@/lib/profileImeta";
 import { UserAvatar } from "@/components/UserAvatar";
+import { useScrollFade } from "@/hooks/useScrollFade";
+import { compactPreview } from "@/lib/compactPreview";
 
 /**
  * Highlight case-insensitive `query` matches in `text`, rendering NIP-30 emoji
@@ -247,6 +254,8 @@ const ConversationRow = memo(function ConversationRow({
   const openProfile = useOpenProfile();
   const { toast } = useToast();
   const intl = useIntl();
+  // Regex passes over the text: once per preview, not per row render.
+  const compacted = useMemo(() => (previewText ? compactPreview(previewText) : undefined), [previewText]);
 
   // While searching, keep rows matching the name/handle or a decrypted message
   // (`messageMatch`, which then replaces the preview line).
@@ -254,7 +263,8 @@ const ConversationRow = memo(function ConversationRow({
   const nameMatches = q.length > 0 && `${name} ${metadata?.nip05 ?? ""}`.toLowerCase().includes(q);
   if (q && !nameMatches && messageMatch === undefined) return null;
 
-  const secondLine = messageMatch ?? previewText;
+  // A search match keeps its words (the highlight points into them); a preview is compacted to fit.
+  const secondLine = messageMatch ?? compacted;
   const secondLineHighlight = q && secondLine ? secondLine.toLowerCase().includes(q) : false;
 
   return (
@@ -265,9 +275,12 @@ const ConversationRow = memo(function ConversationRow({
           data-conversation={conversation}
           onClick={() => actions.open(conversation)}
           className={cn(
-            // Larger than a channel row: avatar and preview carry recognition here.
-            "flex items-center gap-3 w-full px-2 py-2.5 clip-corner text-left transition-colors",
-            active ? "bg-secondary" : "hover:bg-secondary/60",
+            // 48px avatars 16px apart: a 64px row, 8px above and below. The fill is a cut
+            // ::before so the row's clip-path can't crop an Ultra frame's glow. It (and the
+            // isolation keeping it under the row) exists only while shown.
+            "relative flex items-center gap-3 w-full px-2 py-2 text-left",
+            "before:hidden before:pointer-events-none before:absolute before:inset-0 before:-z-10 before:clip-corner",
+            active ? "isolate before:block before:bg-secondary" : "hover:isolate hover:before:block before:bg-secondary/60",
           )}
         >
           {/* Never fetch a request's avatar: it would confirm a live reader to the sender. */}
@@ -993,20 +1006,24 @@ const Conversation = memo(function Conversation({
     <div className="flex flex-col flex-1 min-h-0">
       {/* Keyed by CONVERSATION, matching the launch card's `ChatScopeContext`. */}
       <AppStageSlot scope={{ kind: "dm", conversation }} />
-      <header className="relative h-12 touch:h-[3.25rem] mx-gutter mt-1 sidebar:mt-3 px-2 sidebar:px-3 flex items-center gap-2 shrink-0 clip-corner-lg bg-chrome">
+      <header className="relative h-12 touch:h-[3.25rem] mx-gutter mt-2 sidebar:mt-3 px-2 touch:px-1 touch:[--pad:0.25rem] flex items-center gap-2 sidebar:gap-3 shrink-0 clip-panel bg-chrome">
         <Button
           variant="ghost"
           size="icon"
           aria-label={intl.formatMessage({ id: "dmsPage.backToConversations", defaultMessage: "Back to conversations" })}
-          className="size-9 touch:size-11 shrink-0 sidebar:hidden"
+          className="size-8 touch:size-11 shrink-0 sidebar:hidden"
           onClick={onBack}
         >
           <ChevronLeft className="size-5" />
         </Button>
-        <div className="relative shrink-0">
-          <DmAvatar peers={peers} selfPubkey={user?.pubkey} sizePx={28} className="size-7" />
-          {/* Older-history paging reports here, as on a Concord channel header. */}
-          <SyncStatusIndicator className="absolute -bottom-1 -right-1 z-10" />
+        {/* Desktop: the avatar's 40px slot and 12px gap match a message row's, so the name
+            starts on the timeline's text column. */}
+        <div className="flex shrink-0 sidebar:w-10 sidebar:justify-center">
+          <div className="relative">
+            <DmAvatar peers={peers} selfPubkey={user?.pubkey} sizePx={28} className="size-7" />
+            {/* Older-history paging reports here, as on a Concord channel header. */}
+            <SyncStatusIndicator className="absolute -bottom-1 -right-1 z-10" />
+          </div>
         </div>
         <div className="flex items-center gap-1.5 flex-1 min-w-0">
           <h1 className="font-semibold truncate min-w-0">
@@ -1275,7 +1292,7 @@ const Conversation = memo(function Conversation({
 
       {/* "Decrypt all" also grants consent for future threads. */}
       {decryptDeclined && hasEncrypted && (
-        <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/30 px-4 py-2">
+        <div className="flex items-center justify-between gap-3 border-b border-chrome bg-muted/30 px-4 py-2">
           <div className="flex items-center gap-2 text-xs text-muted-foreground min-w-0">
             <Lock className="size-3.5 shrink-0" />
             <span className="truncate">
@@ -1801,12 +1818,12 @@ function NewDMPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col safe-area-top">
-      <header className="h-12 touch:h-[3.25rem] mx-gutter mt-1 sidebar:mt-3 px-2 sidebar:px-3 flex items-center gap-2 shrink-0 clip-corner-lg bg-chrome">
+      <header className="h-12 touch:h-[3.25rem] mx-gutter mt-2 sidebar:mt-3 px-2 touch:px-1 touch:[--pad:0.25rem] flex items-center gap-2 shrink-0 clip-panel bg-chrome">
         <Button
           variant="ghost"
           size="icon"
           aria-label={intl.formatMessage({ id: "dmsPage.backToConversations", defaultMessage: "Back to conversations" })}
-          className="size-9 touch:size-11 shrink-0 sidebar:hidden"
+          className="size-8 touch:size-11 shrink-0 sidebar:hidden"
           onClick={onCancel}
         >
           <ChevronLeft className="size-5" />
@@ -1989,7 +2006,9 @@ function ConversationSectionHeader({
   return (
     <div
       className={cn(
-        "px-2.5 pt-3 pb-px text-2xs font-semibold uppercase tracking-wider text-muted-foreground",
+        // 24px under the avatars above, 8px over its own (half the rows' 16px gap), so it reads
+        // as theirs. Under the requests row it starts on 144, the first community tile's top.
+        "mt-4 flex h-3 items-center px-2 text-2xs font-semibold uppercase tracking-wider text-muted-foreground",
         className,
       )}
     >
@@ -1998,8 +2017,8 @@ function ConversationSectionHeader({
   );
 }
 
-/** Approx height of one conversation row (avatar size-12 + py-2.5), for the gate placeholder. */
-const ROW_MIN_H = 68;
+/** One conversation row (avatar size-12 + py-2), for the gate placeholder. */
+const ROW_MIN_H = 64;
 /**
  * Rows rendered eagerly before gating (a tall viewport's worth). Gated by
  * POSITION, not list length: rows are expensive (avatar, profile, presence
@@ -2071,13 +2090,13 @@ function dm17LatestRumor(latest: Dm17Conversation["latest"]): NostrRumor {
  * The request-tier entry row. Deliberately low-salience (muted count, no rail
  * badge): flooding a stranger's inbox must not light up their UI.
  */
-function RequestsEntryRow({ count, filtered, onClick }: { count: number; filtered: number; onClick: () => void }) {
+function RequestsEntryRow({ count, filtered, invites, onClick }: { count: number; filtered: number; invites: number; onClick: () => void }) {
   return (
     <button
       type="button"
       onClick={onClick}
       // Phones: 4px up, keeping pace with the rail's tighter mobile spacing.
-      className="flex items-center gap-3 w-full px-2 py-2.5 max-sidebar:-mt-1 clip-corner text-left transition-colors hover:bg-secondary/60"
+      className="flex items-center gap-3 w-full px-2 py-2 clip-corner text-left transition-colors hover:bg-secondary/60"
     >
       <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
         <Inbox className="size-5" aria-hidden />
@@ -2087,10 +2106,22 @@ function RequestsEntryRow({ count, filtered, onClick }: { count: number; filtere
           <FormattedMessage id="dmsPage.requests.entryTitle" defaultMessage="Message requests" />
         </div>
         <div className="text-sm text-muted-foreground truncate">
-          {count > 0 ? (
+          {count > 0 && invites > 0 ? (
+            <FormattedMessage
+              id="dmsPage.requests.entryCountWithInvites"
+              defaultMessage="{people, plural, one {# person waiting} other {# people waiting}} · {invites, plural, one {# invite} other {# invites}}"
+              values={{ people: count, invites }}
+            />
+          ) : invites > 0 ? (
+            <FormattedMessage
+              id="dmsPage.requests.entryInvites"
+              defaultMessage="{count, plural, one {# invite waiting} other {# invites waiting}}"
+              values={{ count: invites }}
+            />
+          ) : count > 0 ? (
             <FormattedMessage
               id="dmsPage.requests.entryCount"
-              defaultMessage="{count, plural, one {# person you don't follow} other {# people you don't follow}}"
+              defaultMessage="{count, plural, one {# person waiting} other {# people waiting}}"
               values={{ count }}
             />
           ) : (
@@ -2108,6 +2139,30 @@ function RequestsEntryRow({ count, filtered, onClick }: { count: number; filtere
 }
 
 const NO_ROWS: DmListRow[] = [];
+
+/** An invite or mesh DM, placed among the conversations by its time. */
+type ListExtra =
+  | { kind: "invite"; at: number; item: InviteInboxItem }
+  | { kind: "mesh"; at: number; entry: MeshDmEntry };
+type ListEntry = { kind: "row"; row: DmListRow; index: number } | ListExtra;
+
+/**
+ * Merge newest-first `extras` into the newest-first rows. An undated row (a
+ * started thread with no message yet) keeps its place: it sorts as the row above it.
+ */
+function interleaveByTime(rows: DmListRow[], extras: ListExtra[]): ListEntry[] {
+  const out: ListEntry[] = [];
+  let next = 0;
+  let at = Infinity;
+  rows.forEach((row, index) => {
+    const created = dmListRowCreatedAt(row);
+    if (created > 0) at = created;
+    while (next < extras.length && extras[next].at > at) out.push(extras[next++]);
+    out.push({ kind: "row", row, index });
+  });
+  while (next < extras.length) out.push(extras[next++]);
+  return out;
+}
 
 /** Exported for DMsPage.list.test.tsx, which renders it directly. */
 export function ConversationList({
@@ -2131,6 +2186,8 @@ export function ConversationList({
   loadMore,
   hasMore,
   isLoadingMore,
+  extras,
+  dmsOff = false,
   className,
 }: {
   rows: DmListRow[];
@@ -2156,10 +2213,21 @@ export function ConversationList({
   loadMore: () => Promise<number>;
   hasMore: boolean;
   isLoadingMore: boolean;
+  /** Invites and the mesh, listed beside the conversations. */
+  extras?: MessagesExtras;
+  /** DMs turned off: only `extras` are listed, with no compose or search. */
+  dmsOff?: boolean;
   className?: string;
 }) {
+  const fadeRef = useScrollFade<HTMLDivElement>();
   const { user } = useCurrentUser();
   const { getLastRead } = useReadStateActions();
+  // The rows' unread marks read these stamps during render, so a read re-renders the list.
+  const readKeys = useMemo(
+    () => [...rows, ...requestRows].map((c) => dmReadKey(c.conversation)),
+    [rows, requestRows],
+  );
+  useReadStampsSig(readKeys);
   const { registerCallBarSlot, activeCall } = useCall();
   const { config } = useAppContext();
   const muteUser = useMuteUser();
@@ -2258,8 +2326,20 @@ export function ConversationList({
     ];
   }, [rows, pinnedPeers]);
 
-  // Searching gives a flat list (rows self-hide, so headers could label nothing).
-  const sectioned = search.trim().length === 0 && pinnedRows.length > 0;
+  // Searching gives a flat list (rows self-hide, so headers could label nothing),
+  // without invites or the mesh, which search doesn't reach.
+  const searching = search.trim().length > 0;
+  const showNearby = !searching && !!extras?.showNearby;
+  const sectioned = !searching && (pinnedRows.length > 0 || showNearby);
+  const otherEntries = useMemo(() => {
+    if (searching || !extras) return interleaveByTime(otherRows, []);
+    const timed: ListExtra[] = [
+      ...extras.invites.map((item): ListExtra => ({ kind: "invite", at: item.invite.receivedAt, item })),
+      ...extras.meshDms.map((entry): ListExtra => ({ kind: "mesh", at: entry.latest.created_at, entry })),
+    ].sort((a, b) => b.at - a.at);
+    return interleaveByTime(otherRows, timed);
+  }, [otherRows, extras, searching]);
+  const activeExtra = extras?.active;
 
   // No gating while searching: placeholders would reserve height for self-hidden rows.
   const gateRows = search.trim().length === 0;
@@ -2317,6 +2397,29 @@ export function ConversationList({
     </DeferredRow>
   );
 
+  const renderEntry = (entry: ListEntry, offset: number) => {
+    if (entry.kind === "row") return renderRow(entry.row, offset + entry.index);
+    if (!extras) return null;
+    if (entry.kind === "invite") {
+      return (
+        <InviteListRow
+          key={`invite:${entry.item.invite.wrapId}`}
+          item={entry.item}
+          active={activeExtra?.kind === "invite" && activeExtra.wrapId === entry.item.invite.wrapId}
+          onOpen={extras.openInvite}
+        />
+      );
+    }
+    return (
+      <MeshDmRow
+        key={`mesh:${entry.entry.peerID}`}
+        entry={entry.entry}
+        active={activeExtra?.kind === "nearby" && activeExtra.peerID === entry.entry.peerID}
+        onOpen={extras.openNearby}
+      />
+    );
+  };
+
   // Slot for the persistent desktop call bar (like ChannelSidebar).
   const callBarRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -2342,25 +2445,28 @@ export function ConversationList({
   const newMessageLabel = intl.formatMessage({ id: "dmsPage.newMessage", defaultMessage: "New message" });
 
   const requestCount = requestRows.length + filteredRows.length;
-  const showRequestsEntry = config.showDmRequests && requestCount > 0 && search.trim().length === 0;
+  const inviteRequests = extras?.inviteRequests ?? [];
+  const showDmRequestsEntry = config.showDmRequests && requestCount > 0;
+  const showRequestsEntry = !searching && (showDmRequestsEntry || inviteRequests.length > 0);
   const dismissAllLabel = intl.formatMessage({ id: "dmsPage.requests.dismissAll", defaultMessage: "Dismiss all requests" });
 
   return (
     <aside
       className={cn(
-        // No `safe-area-top`: the header's padding carries the inset (like ChannelSidebarView).
-        "relative flex flex-col min-w-0 shrink-0 bg-chrome",
+        // Transparent, like ChannelSidebarView: the list is a floating panel and the account
+        // pill floats below it on the composer's line.
+        "relative flex flex-col min-w-0 shrink-0 pr-3 sidebar:pr-0",
+        "pt-[calc(0.5rem+var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] sidebar:pt-[calc(0.75rem+var(--safe-area-inset-top,env(safe-area-inset-top,0px)))]",
         className,
       )}
     >
-      {/* Phones: 2px tighter, keeping pace with the rail's tighter mobile spacing. */}
-      <div className="px-3 pt-[calc(0.625rem+var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] sidebar:pt-[calc(0.75rem+var(--safe-area-inset-top,env(safe-area-inset-top,0px)))] shrink-0">
+      <div className="relative flex flex-1 min-h-0 flex-col overflow-hidden clip-panel bg-chrome">
+      <div className="px-2 shrink-0">
         <div className="relative overflow-hidden">
           <div
             className={cn(
-              // Desktop: the top-bar band (12-60px). Rows then step by the rail's 68px, the first
-              // avatar exactly over the rail's DM icon (80-128px). Phones hold the inbox's
-              // button height while Requests hides them, so both lists start on one line.
+              // Desktop: the top-bar band (12-60px). Phones hold the inbox's button height while
+              // Requests hides them, so both lists start on one line.
               "flex items-center justify-between py-1 min-h-10 touch:min-h-[3.25rem] sidebar:h-12 sidebar:py-0",
               requesting ? "pl-0" : "pl-2",
             )}
@@ -2369,13 +2475,14 @@ export function ConversationList({
               <button
                 type="button"
                 onClick={() => onViewChange("inbox")}
-                className="flex items-center gap-1 pr-2 py-1 rounded text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground transition-colors"
+                className="flex items-center gap-1 pr-2 py-1 clip-corner font-semibold text-muted-foreground hover:text-foreground transition-colors"
               >
                 <ChevronLeft className="size-4" aria-hidden />
                 <FormattedMessage id="dmsPage.list.requests" defaultMessage="Requests" />
               </button>
             ) : (
-              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              // The panel's title, ranked above the section labels under it.
+              <span className="font-semibold">
                 <FormattedMessage id="dmsPage.list.messages" defaultMessage="Messages" />
               </span>
             )}
@@ -2395,7 +2502,7 @@ export function ConversationList({
                 <TooltipContent>{dismissAllLabel}</TooltipContent>
               </Tooltip>
             )}
-            <div className={cn("flex items-center gap-2", requesting && "hidden")}>
+            <div className={cn("flex items-center gap-2", (requesting || dmsOff) && "hidden")}>
               {hasUnread && (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -2474,7 +2581,7 @@ export function ConversationList({
               variant="ghost"
               size="icon"
               aria-label={intl.formatMessage({ id: "dmsPage.list.closeSearch", defaultMessage: "Close search" })}
-              className="size-8 touch:size-10 shrink-0 text-muted-foreground"
+              className="size-8 touch:size-11 shrink-0 text-muted-foreground"
               onClick={closeSearch}
             >
               <X className="size-4" />
@@ -2484,9 +2591,10 @@ export function ConversationList({
       </div>
 
       {/* pan-y: a scroller re-allows every pan, letting the browser claim the close swipe. */}
-      <div className="flex-1 overflow-y-auto touch-pan-y px-3 py-2 sidebar:pt-2.5" onScroll={handleListScroll}>
-        {dmSupported && !requesting && <DmInboxNotice dismissible className="mb-2" />}
-        {!dmSupported ? (
+      <div ref={fadeRef} // 4px + a row's 8px: the first avatar sits on the 72px line, level with the rail's DM tile.
+        className="flex-1 overflow-y-auto scrollbar-hidden scroll-fade fade-on-chrome touch-pan-y px-2 pt-1 pb-2" onScroll={handleListScroll}>
+        {dmSupported && !requesting && !dmsOff && <DmInboxNotice dismissible className="mb-2" />}
+        {!dmSupported && !dmsOff ? (
           <p className="text-sm text-muted-foreground p-3">
             <FormattedMessage
               id="dmsPage.list.unsupported"
@@ -2495,6 +2603,27 @@ export function ConversationList({
           </p>
         ) : requesting ? (
           <>
+            {inviteRequests.length > 0 && (
+              <>
+                <ConversationSectionHeader className="mt-1">
+                  <FormattedMessage id="invitesPage.title" defaultMessage="Invites" />
+                </ConversationSectionHeader>
+                {inviteRequests.map((item) => (
+                  <InviteListRow
+                    key={item.invite.wrapId}
+                    item={item}
+                    request
+                    active={activeExtra?.kind === "invite" && activeExtra.wrapId === item.invite.wrapId}
+                    onOpen={extras!.openInvite}
+                  />
+                ))}
+                <ConversationSectionHeader>
+                  <FormattedMessage id="dmsPage.list.messages" defaultMessage="Messages" />
+                </ConversationSectionHeader>
+              </>
+            )}
+            {!dmsOff && (
+            <>
             <p className="px-2.5 pt-1 pb-2 text-xs text-muted-foreground">
               <FormattedMessage
                 id="dmsPage.requests.description"
@@ -2578,6 +2707,8 @@ export function ConversationList({
                 </p>
               )}
             </div>
+            </>
+            )}
           </>
         ) : isLoading && !hasSyncedRoster ? (
           <ConversationRowSkeletons />
@@ -2595,28 +2726,37 @@ export function ConversationList({
             {/* The request entry covers the whole list; hidden while searching. */}
             {showRequestsEntry && (
               <RequestsEntryRow
-                count={requestRows.length}
-                filtered={filteredRows.length}
+                count={showDmRequestsEntry ? requestRows.length : 0}
+                filtered={showDmRequestsEntry ? filteredRows.length : 0}
+                invites={inviteRequests.length}
                 onClick={() => onViewChange("requests")}
               />
             )}
             {sectioned ? (
               <>
                 {/* First in the list it needs room under the top bar; after the requests row it doesn't. */}
-                <ConversationSectionHeader className={showRequestsEntry ? "pt-0.5" : "pt-[9px]"}>
+                <ConversationSectionHeader>
                   <FormattedMessage id="dmsPage.list.pinned" defaultMessage="Pinned" />
                 </ConversationSectionHeader>
+                {showNearby && (
+                  <NearbyRow
+                    active={activeExtra?.kind === "nearby" && !activeExtra.peerID}
+                    onOpen={() => extras?.openNearby()}
+                  />
+                )}
                 {pinnedRows.map((c, i) => renderRow(c, i))}
-                {otherRows.length > 0 && (
-                  <ConversationSectionHeader className="pt-1">
+                {otherEntries.length > 0 && (
+                  <ConversationSectionHeader>
                     <FormattedMessage id="dmsPage.list.recent" defaultMessage="Recent" />
                   </ConversationSectionHeader>
                 )}
                 {/* Numbering continues across sections (position in the scroll container is what matters). */}
-                {otherRows.map((c, i) => renderRow(c, pinnedRows.length + i))}
+                {otherEntries.map((entry) => renderEntry(entry, pinnedRows.length))}
               </>
-            ) : (
+            ) : searching ? (
               [...pinnedRows, ...otherRows].map((c, i) => renderRow(c, i))
+            ) : (
+              otherEntries.map((entry) => renderEntry(entry, 0))
             )}
             {followSuggestions.length > 0 && (
               <>
@@ -2654,11 +2794,13 @@ export function ConversationList({
         )}
       </div>
 
-      <div ref={callBarRef} className="empty:hidden shrink-0" />
+      </div>
 
-      <div className="px-3 pb-[var(--bottom-chrome-pad)] sidebar:pb-[var(--safe-area-pad-bottom-tight)] shrink-0">
+      <div ref={callBarRef} className="empty:hidden shrink-0 pt-3" />
+
+      <div className="pt-3 pb-[var(--bottom-chrome-pad)] sidebar:pb-[var(--safe-area-pad-bottom-tight)] shrink-0">
         <div className="sidebar:pb-2">
-          <LoginArea className="w-full flex" />
+          <AccountBar />
         </div>
       </div>
     </aside>
@@ -2669,10 +2811,11 @@ export function ConversationList({
  * Top-level Direct Messages surface (account-level, not per server). DMs ride
  * legacy NIP-04 kind 4 or NIP-17 sealed rumors over the user's own relays.
  */
-export function DMsPage() {
+export function DMsPage({ pane }: { pane?: "invite" | "nearby" } = {}) {
+  const intl = useIntl();
   const navigate = useNavigate();
   const stableNavigate = useStableNavigate();
-  const { peer: rawPeer } = useParams<{ peer: string }>();
+  const { peer: rawPeer, wrapId, meshPeer } = useParams<{ peer: string; wrapId: string; meshPeer: string }>();
   const { user } = useCurrentUser();
   const self = user?.pubkey;
   const dmSupported = useDMSupport();
@@ -2701,6 +2844,65 @@ export function DMsPage() {
   const { close: closeDm, closeMany: closeManyDms, reopen: reopenDm, reopenForNewMessages, isClosed: isDmClosed } = useClosedDms();
   const [composing, setComposing] = useState(false);
   const [listView, setListView] = useState<DmListView>("inbox");
+  const dmsOff = config.dmsDisabled;
+
+  // What Messages lists beside conversations: direct invites and the mesh.
+  const { items: inviteItems, requests: inviteRequests } = useInviteInbox();
+  const { mesh } = useMeshTransport();
+  const activeInviteId = pane === "invite" ? wrapId : undefined;
+  const meshView = useMemo<MeshView | undefined>(() => {
+    if (pane !== "nearby") return undefined;
+    return meshPeer ? { type: "dm", peerID: meshPeer } : { type: "broadcast" };
+  }, [pane, meshPeer]);
+  const activeInvite = useMemo(
+    () => (activeInviteId
+      ? [...inviteItems, ...inviteRequests].find((it) => it.invite.wrapId === activeInviteId)
+      : undefined),
+    [activeInviteId, inviteItems, inviteRequests],
+  );
+  const activeInviteIsRequest = !!activeInviteId && inviteRequests.some((it) => it.invite.wrapId === activeInviteId);
+  const meshDms = useMemo<MeshDmEntry[]>(() => {
+    if (!mesh.available) return [];
+    const nickname = new Map(mesh.peers.map((p) => [p.peerID, p.nickname]));
+    return Object.entries(mesh.directMessages).flatMap(([peerID, msgs]) => {
+      const latest = msgs.reduce<ChatMsg | undefined>((best, m) => (!best || m.created_at >= best.created_at ? m : best), undefined);
+      return latest ? [{ peerID, nickname: nickname.get(peerID), latest }] : [];
+    });
+  }, [mesh.available, mesh.peers, mesh.directMessages]);
+
+  // Opening an invite marks it (and everything older) seen; accepting stays explicit.
+  const covered = usePageCovered();
+  const { markRead: markInviteRead } = useReadStateActions();
+  const activeInviteAt = activeInvite?.invite.receivedAt;
+  useEffect(() => {
+    if (!covered && activeInviteAt) markInviteRead(concordInviteReadKey(), activeInviteAt);
+  }, [covered, activeInviteAt, markInviteRead]);
+
+  const openInvite = useCallback((id: string) => {
+    setComposing(false);
+    stableNavigate(inviteRoute(id));
+  }, [stableNavigate]);
+  const openNearby = useCallback((peerID?: string) => {
+    setComposing(false);
+    stableNavigate(nearbyRoute(peerID));
+  }, [stableNavigate]);
+  const openMeshView = useCallback(
+    (view: MeshView) => openNearby(view.type === "dm" ? view.peerID : undefined),
+    [openNearby],
+  );
+  const extras = useMemo<MessagesExtras>(() => ({
+    invites: inviteItems,
+    inviteRequests,
+    showNearby: mesh.available,
+    meshDms,
+    active: activeInviteId
+      ? { kind: "invite", wrapId: activeInviteId }
+      : meshView
+        ? { kind: "nearby", peerID: meshView.type === "dm" ? meshView.peerID : undefined }
+        : undefined,
+    openInvite,
+    openNearby,
+  }), [inviteItems, inviteRequests, mesh.available, meshDms, activeInviteId, meshView, openInvite, openNearby]);
 
   // True until EVERY input to `rows` settles; a partial list is wrong and
   // re-sorts, so show the snapshot/roster/skeletons meanwhile. (`kind4Loading`
@@ -2908,14 +3110,17 @@ export function DMsPage() {
     if (activePeer && requestRows.some((c) => c.conversation === activePeer)) setListView("requests");
   }, [activePeer, requestRows]);
   useEffect(() => {
-    if (visibleRequestRows.length + visibleFilteredRows.length === 0) setListView("inbox");
-  }, [visibleRequestRows.length, visibleFilteredRows.length]);
+    if (activeInviteIsRequest) setListView("requests");
+  }, [activeInviteIsRequest]);
+  useEffect(() => {
+    if (visibleRequestRows.length + visibleFilteredRows.length + inviteRequests.length === 0) setListView("inbox");
+  }, [visibleRequestRows.length, visibleFilteredRows.length, inviteRequests.length]);
   // Back from the request list returns to the inbox, ahead of SwipeReveal's
   // root-screen back (leave the app), which applies only there.
   useAndroidBack(() => {
     setListView("inbox");
     return true;
-  }, listView === "requests" && !activePeer && !composing, "overlay");
+  }, listView === "requests" && !activePeer && !composing && !pane, "overlay");
 
   // Restored snapshot of the final merged OUTCOME, so live rows replace it without reshuffling.
   const restoredRows = useMemo(() => {
@@ -2967,11 +3172,14 @@ export function DMsPage() {
   // The list, with the first page of the inbox pass running under it, is this route's first
   // paint, so it opens the boot gate: what the gate releases slowed that page's decrypt and
   // write. An open thread's timeline opens the gate itself.
-  const listPainted = !activePeer && !showSkeletons;
+  const listPainted = !activePeer && (!showSkeletons || dmsOff);
   usePerfMilestone("dm.list painted", listPainted);
   useEffect(() => {
-    if (listPainted) void whenDm17InboxFirstPage(self).then(markBootPainted);
-  }, [listPainted, self]);
+    if (!listPainted) return;
+    // With DMs off there is no inbox pass to wait for.
+    if (dmsOff) markBootPainted();
+    else void whenDm17InboxFirstPage(self).then(markBootPainted);
+  }, [listPainted, self, dmsOff]);
   const displayRows = useMemo(() => {
     if (!isLoading || visibleRestoredRows.length === 0) return withNoteToSelf(visibleRows);
     if (!activePeer || visibleRestoredRows.some((r) => r.conversation === activePeer)) {
@@ -3097,12 +3305,12 @@ export function DMsPage() {
     setComposing(true);
   };
 
-  // Mobile: the list shows when there's no thread and no compose pane.
-  const listRevealed = !activePeer && !composing;
+  // Mobile: the list shows when there's no thread, invite, mesh or compose pane.
+  const listRevealed = !activePeer && !composing && !pane;
 
   return (
     <ChatShell
-      scope={renderedPeer ? { kind: "dm", conversation: renderedPeer } : undefined}
+      scope={renderedPeer && !pane ? { kind: "dm", conversation: renderedPeer } : undefined}
       reveal={{
         open: listRevealed,
         onReveal: revealList,
@@ -3112,16 +3320,16 @@ export function DMsPage() {
         <>
           <ServerRail />
           <ConversationList
-            rows={displayRows}
-            requestRows={visibleRequestRows}
-            filteredRows={visibleFilteredRows}
+            rows={dmsOff ? NO_ROWS : displayRows}
+            requestRows={dmsOff ? NO_ROWS : visibleRequestRows}
+            filteredRows={dmsOff ? NO_ROWS : visibleFilteredRows}
             view={listView}
             onViewChange={setListView}
             previews={previews}
             events={events}
             activePeer={activePeer}
             dmSupported={dmSupported || dm17Supported}
-            isLoading={showSkeletons}
+            isLoading={showSkeletons && !dmsOff}
             hasUnread={hasUnreadDms}
             onMarkAllRead={markAllDmsRead}
             onCompose={startComposing}
@@ -3132,15 +3340,49 @@ export function DMsPage() {
             loadMore={loadMore}
             hasMore={hasMore}
             isLoadingMore={isLoadingMore}
+            extras={extras}
+            dmsOff={dmsOff}
             // Wider than ChannelSidebarView: rows carry avatar, name and preview.
-            className="w-72 xl:w-80 touch:max-sidebar:flex-1"
+            className="w-[var(--channel-list-w,16rem)] touch:max-sidebar:flex-1"
           />
         </>
         ),
       }}
     >
       {/* A new-DM recipient picker takes this column in place of the empty state. */}
-        {renderedPeer ? (
+        {meshView ? (
+          <MeshPane view={meshView} onOpen={openMeshView} onBack={revealList} />
+        ) : activeInviteId ? (
+          activeInvite ? (
+            <InboxInviteDetail
+              key={activeInvite.invite.wrapId}
+              invite={activeInvite.invite}
+              isRequest={activeInviteIsRequest}
+              onDone={revealList}
+              onBack={revealList}
+            />
+          ) : (
+            // A stale link: the invite was accepted or declined, or hasn't loaded yet.
+            <div className="flex flex-1 flex-col min-h-0 safe-area-top">
+              <div className="h-12 mx-gutter mt-2 px-2 touch:px-1 flex items-center shrink-0 sidebar:hidden">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={intl.formatMessage({ id: "dmsPage.backToConversations", defaultMessage: "Back to conversations" })}
+                  className="size-8 touch:size-11 shrink-0"
+                  onClick={revealList}
+                >
+                  <ChevronLeft className="size-5" />
+                </Button>
+              </div>
+              <div className="dm-empty-pane flex flex-1 items-center justify-center text-muted-foreground p-8 text-center">
+                <p className="text-sm">
+                  <FormattedMessage id="invitesPage.noPending" defaultMessage="You have no pending invites." />
+                </p>
+              </div>
+            </div>
+          )
+        ) : renderedPeer ? (
             <Conversation
               key={renderedPeer}
               conversation={renderedPeer}
@@ -3158,10 +3400,12 @@ export function DMsPage() {
               <p className="text-sm">
                 <FormattedMessage id="dmsPage.selectConversation" defaultMessage="Select a conversation" />
               </p>
-              <Button className="mt-1 clip-corner-lg" onClick={startComposing}>
-                <PenSquare className="size-4" />
-                <FormattedMessage id="dmsPage.newMessage" defaultMessage="New message" />
-              </Button>
+              {!dmsOff && (
+                <Button className="mt-1 clip-corner-lg" onClick={startComposing}>
+                  <PenSquare className="size-4" />
+                  <FormattedMessage id="dmsPage.newMessage" defaultMessage="New message" />
+                </Button>
+              )}
             </div>
           </div>
         )}

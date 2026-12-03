@@ -51,7 +51,6 @@ import { ChannelNavContext } from "@/contexts/ChannelNavContext";
 import { ChatScopeContext } from "@/contexts/ChatScopeContext";
 import { MemberActionsContext, type MemberActionItem, type MemberActionsValue } from "@/contexts/MemberActionsContext";
 import { CustomEmojisProvider } from "@/hooks/useCustomEmojis";
-import { useAppContext } from "@/hooks/useAppContext";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useCall } from "@/hooks/useCall";
 import { useChannelNavValue } from "@/hooks/useChannelNav";
@@ -60,7 +59,7 @@ import { useGroupMembership, useJoinGroup, useLeaveGroup } from "@/hooks/useGrou
 import { useGroupModeration } from "@/hooks/useGroupModeration";
 import { useRelayMembers } from "@/hooks/useRelayMembers";
 import { useHeaderOverflow } from "@/hooks/useHeaderOverflow";
-import { useIsTouch } from "@/hooks/useIsMobile";
+import { useMemberListVisible } from "@/hooks/useMemberListVisible";
 import { useMobileMembersOverlay } from "@/hooks/useMobileMembersOverlay";
 import { useRelayLivekitSupport } from "@/hooks/useLivekit";
 import { useMediaSrc } from "@/hooks/useMediaPolicy";
@@ -162,7 +161,6 @@ export function GroupPage() {
 
   const intl = useIntl();
   const { user } = useCurrentUser();
-  const { config, updateConfig } = useAppContext();
   const navigate = useNavigate();
   const { data: details, isLoading } = useGroup(relayUrl, groupId);
   // Community-level roles (NIP-43, kind 13534): on Buzz, owner/admin applies to every channel.
@@ -205,13 +203,9 @@ export function GroupPage() {
   const channelKey = relayUrl && groupId ? channelMuteKey(relayUrl, groupId) : undefined;
   const serverKey = relayUrl ? communityMuteKey(relayUrl) : undefined;
   const { activeCall, joinCall } = useCall();
-  const isTouchDevice = useIsTouch();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
-  /** Desktop member roster visibility (`memberListVisible`); defaults off on touch devices. */
-  const membersVisible = config.memberListVisible ?? !isTouchDevice;
-  const toggleMembersVisible = () =>
-    updateConfig((c) => ({ ...c, memberListVisible: !(c.memberListVisible ?? !isTouchDevice) }));
+  const [membersVisible, toggleMembersVisible] = useMemberListVisible();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [pinsOpen, setPinsOpen] = useState(false);
@@ -260,15 +254,15 @@ export function GroupPage() {
         const out: MemberActionItem[] = [];
         const tier = (change: TierChange) => tierChangeConfirm("nip29", change);
         if (!targetAdmin) {
-          out.push({ id: "make-admin", label: intl.formatMessage({ id: "groupPage.member.makeAdmin", defaultMessage: "Make admin" }), icon: Crown, confirm: tier("admin"), onSelect: () => setRoles(["admin"]) });
+          out.push({ id: "make-admin", label: intl.formatMessage({ id: "groupPage.member.makeAdmin", defaultMessage: "Make admin" }), icon: Crown, section: "rank", confirm: tier("admin"), onSelect: () => setRoles(["admin"]) });
         }
         if (targetAdmin) {
-          out.push({ id: "make-moderator", label: intl.formatMessage({ id: "groupPage.member.demote", defaultMessage: "Demote to moderator" }), icon: Shield, confirm: tier("demote"), onSelect: () => setRoles(["moderator"]) });
+          out.push({ id: "make-moderator", label: intl.formatMessage({ id: "groupPage.member.demote", defaultMessage: "Demote to moderator" }), icon: Shield, section: "rank", confirm: tier("demote"), onSelect: () => setRoles(["moderator"]) });
         } else if (!targetModerator) {
-          out.push({ id: "make-moderator", label: intl.formatMessage({ id: "groupPage.member.makeModerator", defaultMessage: "Make moderator" }), icon: Shield, confirm: tier("moderator"), onSelect: () => setRoles(["moderator"]) });
+          out.push({ id: "make-moderator", label: intl.formatMessage({ id: "groupPage.member.makeModerator", defaultMessage: "Make moderator" }), icon: Shield, section: "rank", confirm: tier("moderator"), onSelect: () => setRoles(["moderator"]) });
         }
         if (targetAdmin || targetModerator) {
-          out.push({ id: "remove-tier", label: intl.formatMessage({ id: "groupPage.member.removeRole", defaultMessage: "Remove role" }), icon: ShieldOff, confirm: tier("remove"), onSelect: () => setRoles([]) });
+          out.push({ id: "remove-tier", label: intl.formatMessage({ id: "groupPage.member.removeRole", defaultMessage: "Remove role" }), icon: ShieldOff, section: "rank", confirm: tier("remove"), onSelect: () => setRoles([]) });
         }
         out.push({
           id: "remove",
@@ -697,12 +691,12 @@ export function GroupPage() {
               "absolute inset-0 z-20 sidebar:static sidebar:z-auto",
               "sidebar:shrink-0 sidebar:w-0 sidebar:transition-[width] sidebar:duration-200 sidebar:ease-out [[data-pane-resizing]_&]:transition-none",
               membersOpen ? "" : "pointer-events-none sidebar:pointer-events-auto",
-              membersVisible && "sidebar:w-[var(--member-list-w,16.5rem)]",
+              membersVisible && "sidebar:w-[var(--member-list-w,16.75rem)]",
             )}
           >
             <div
               className={cn(
-                "relative h-full flex w-full sidebar:w-[var(--member-list-w,16.5rem)] transition-transform duration-200 ease-out",
+                "relative h-full flex w-full sidebar:w-[var(--member-list-w,16.75rem)] transition-transform duration-200 ease-out",
                 membersOpen ? "transform-none" : "translate-x-full",
                 membersVisible ? "sidebar:transform-none" : "sidebar:translate-x-full",
               )}

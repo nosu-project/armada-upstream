@@ -33,6 +33,7 @@ import {
   KIND_WEBXDC,
   PLANE_KINDS,
   PLANE_RULES,
+  VSK_DISSOLVED,
   type Plane,
 } from "@/concord/lib/kinds";
 import { isExpired } from "@/lib/nip17/protocol";
@@ -50,6 +51,7 @@ import { currentGuestbookGroup, guestbookGroups } from "@/concord/lib/guestbook"
 import type { Community } from "@/concord/lib/types";
 import { confirmOutgoing } from "@/concord/lib/outgoing";
 import { nowSecs } from "@/lib/relayClock";
+import { BoundedMap } from "@/lib/boundedMap";
 
 /** The chat plane's channel binding (CORD-03 §3) — the tag chat reads index. */
 const TAG_CHANNEL = "channel";
@@ -70,14 +72,38 @@ function rumorStore(communityIdHex: string): NRumorStore {
  * communities). Bumped on every plane write, delete and removal here, which every
  * row reaches through, including the service's (via the drain's ingest).
  */
-const planeMemo = new Map<string, { rev: number; rows: Promise<NostrRumor[]> }>();
+type PlaneMemo = { rev: number; rows: Promise<NostrRumor[]>; bytes: number };
+/** Bounded by what the rows weigh once read: one large Guestbook alone runs to MBs. */
+const planeMemo = new BoundedMap<string, PlaneMemo>({
+  name: "rumorStorePlanes",
+  max: 128,
+  maxSize: 24_000_000,
+  sizeOf: (m) => m.bytes,
+});
+/** A rumor's rough heap weight: its content and tags, plus the object around them. */
+function rumorBytes(rows: readonly NostrRumor[]): number {
+  let n = 0;
+  for (const r of rows) {
+    n += 300 + r.content.length * 2;
+    for (const t of r.tags) for (const v of t) n += 40 + v.length * 2;
+  }
+  return n;
+}
 const tenantRev = new Map<string, number>();
+/** Per plane, so a Control write leaves the Guestbook read standing and the reverse. */
+const planeRev = new Map<string, number>();
 const MEMO_PLANES: ReadonlySet<Plane> = new Set(["control", "guestbook"]);
 const planeMemoKey = (communityIdHex: string, plane: Plane) => `${plane}:${communityIdHex}`;
 
-function touchTenant(communityIdHex: string): void {
+/** A write to `plane`, or (absent) to rows of any plane. */
+function touchTenant(communityIdHex: string, plane?: Plane): void {
   tenantRev.set(communityIdHex, (tenantRev.get(communityIdHex) ?? 0) + 1);
-  for (const plane of MEMO_PLANES) planeMemo.delete(planeMemoKey(communityIdHex, plane));
+  for (const p of MEMO_PLANES) {
+    if (plane !== undefined && p !== plane) continue;
+    const key = planeMemoKey(communityIdHex, p);
+    planeRev.set(key, (planeRev.get(key) ?? 0) + 1);
+    planeMemo.delete(key);
+  }
 }
 
 /** Moves on every write that can change a community's stored planes, so a derivation of them can be held until it does. */
@@ -90,6 +116,8 @@ export function clearRumorStoreMemory(): void {
   planeMemo.clear();
   recentChatSeals.clear();
   tenantRev.clear();
+  planeRev.clear();
+  planeCounts.clear();
   guestbookAddrs.clear();
   guestbookAddrsReady.clear();
   guestbookAddrsPending.clear();
@@ -881,18 +909,24 @@ export async function queryPlane(
 ): Promise<OpenedEvent[]> {
   const filter: { kinds: number[]; limit?: number } = { kinds: PLANE_RULES[plane].kinds };
   if (MEMO_PLANES.has(plane) && opts?.limit === undefined) {
-    const rev = tenantRev.get(communityIdHex) ?? 0;
     const key = planeMemoKey(communityIdHex, plane);
+    const rev = planeRev.get(key) ?? 0;
     let memo = planeMemo.get(key);
     if (!memo || memo.rev !== rev) {
       // Never handed a signal: one reader's abort must not fail the others.
       const rows = rumorStore(communityIdHex).query([filter]);
-      memo = { rev, rows };
+      memo = { rev, rows, bytes: 0 };
       planeMemo.set(key, memo);
       const held = memo;
-      rows.catch(() => {
-        if (planeMemo.get(key) === held) planeMemo.delete(key);
-      });
+      rows.then(
+        (read) => {
+          // Weighed once read, so the bound sees it.
+          if (planeMemo.peek(key) === held) planeMemo.set(key, { ...held, bytes: rumorBytes(read) });
+        },
+        () => {
+          if (planeMemo.peek(key) === held) planeMemo.delete(key);
+        },
+      );
     }
     const events = await memo.rows;
     opts?.signal?.throwIfAborted();
@@ -902,6 +936,40 @@ export async function queryPlane(
   if (opts?.limit !== undefined) filter.limit = opts.limit;
   const events = await rumorStore(communityIdHex).query([filter], { signal: opts?.signal });
   return events.map(storedToOpened);
+}
+
+/**
+ * Stored Control rumors that could be the owner's grave (CORD-02 §9): one indexed read
+ * by its author and tags, where scanning the plane read all of it. Candidates only;
+ * the caller authenticates them (`isDissolvedOpened`).
+ */
+export async function queryDissolvedGraves(communityIdHex: string, ownerHex: string): Promise<OpenedEvent[]> {
+  const rows = await rumorStore(communityIdHex).query([
+    { kinds: PLANE_RULES.control.kinds, authors: [ownerHex], "#vsk": [VSK_DISSOLVED], "#eid": [communityIdHex] },
+  ]);
+  return rows.map(storedToOpened);
+}
+
+/** Each memoized plane's row count, held until the next write to it, as its rows are. */
+const planeCounts = new Map<string, { rev: number; count: Promise<number | undefined> }>();
+
+/** How many rows a plane holds, or undefined where the store can only estimate. */
+export async function countPlane(communityIdHex: string, plane: Exclude<Plane, "rekey">): Promise<number | undefined> {
+  const key = planeMemoKey(communityIdHex, plane);
+  const rev = planeRev.get(key) ?? 0;
+  const held = MEMO_PLANES.has(plane) ? planeCounts.get(key) : undefined;
+  if (held && held.rev === rev) return held.count;
+  const count = rumorStore(communityIdHex)
+    .count([{ kinds: PLANE_RULES[plane].kinds }])
+    .then(({ count, approximate }) => (approximate ? undefined : count));
+  if (MEMO_PLANES.has(plane)) {
+    const entry = { rev, count };
+    planeCounts.set(key, entry);
+    count.catch(() => {
+      if (planeCounts.get(key) === entry) planeCounts.delete(key);
+    });
+  }
+  return count;
 }
 
 /**
@@ -946,14 +1014,16 @@ export async function queryRekeyRounds(
 /** Rumor kinds a Pin can prove. */
 const PIN_PROVABLE_KINDS: ReadonlySet<number> = new Set([KIND_MESSAGE, KIND_COMMENT, KIND_EDIT]);
 
-/** The seals of messages this session opened, newest last. */
-const recentChatSeals = new Map<string, NostrEvent>();
-const MAX_RECENT_CHAT_SEALS = 4_000;
+/** The seals of messages this session opened, newest last; a seal's content is its message's size. */
+const recentChatSeals = new BoundedMap<string, NostrEvent>({
+  name: "recentChatSeals",
+  max: 4_000,
+  maxSize: 4_000_000,
+  sizeOf: (seal) => 400 + seal.content.length,
+});
 
 function holdChatSeal(key: string, seal: NostrEvent): void {
-  recentChatSeals.delete(key);
   recentChatSeals.set(key, seal);
-  if (recentChatSeals.size > MAX_RECENT_CHAT_SEALS) recentChatSeals.delete(recentChatSeals.keys().next().value as string);
 }
 
 /** KV prefix of stored seals; chat ones written before they were session-only are cleared by schema v8. */
@@ -1016,11 +1086,13 @@ function writeStored(
   opened: OpenedEvent[],
   plane?: Plane,
   snapshot = true,
+  holdSeals = true,
 ): Promise<boolean> {
   if (opened.length === 0 || !communityIdHex) return Promise.resolve(true);
   // Chat leaves the plane memos standing, but a delete can reach any of its author's kinds (NIP-09).
   const touches = plane !== undefined || opened.some((o) => o.kind === KIND_DELETE);
-  if (touches) touchTenant(communityIdHex);
+  const touched = plane !== undefined && !opened.some((o) => o.kind === KIND_DELETE) ? plane : undefined;
+  if (touches) touchTenant(communityIdHex, touched);
   const db = getArmadaDB();
   const s = db.tenant(communityTenant(communityIdHex));
   const writes: Promise<unknown>[] = [];
@@ -1028,7 +1100,7 @@ function writeStored(
     writes.push(s.event(openedToStored(o)));
     // A removed rumor is refused by the store, but its seal is a KV value it never sees.
     if (o.seal && o.sealKind !== KIND_SEAL_PLAINTEXT && PIN_PROVABLE_KINDS.has(o.kind) && !isRemovedMessageId(o.rumorId)) {
-      holdChatSeal(sealKey(communityIdHex, o.rumorId), o.seal);
+      if (holdSeals) holdChatSeal(sealKey(communityIdHex, o.rumorId), o.seal);
       continue;
     }
     if (o.seal && o.sealKind === KIND_SEAL_PLAINTEXT && !isRemovedMessageId(o.rumorId)) {
@@ -1052,7 +1124,7 @@ function writeStored(
     .then(() => true)
     .catch(() => false)
     .finally(() => {
-      if (touches) touchTenant(communityIdHex);
+      if (touches) touchTenant(communityIdHex, touched);
     });
 }
 
@@ -1171,9 +1243,16 @@ export function writeRumors(
   {
     ring = true,
     local = false,
+    holdSeals = true,
   }: {
     /** `false` leaves announcing the write to the caller (a throttled backfill). */
     ring?: boolean;
+    /**
+     * `false` for history read in the background: a Pin of a message nobody has seen
+     * this session fetches its wrap again, and holding thousands of its seals would
+     * evict those of the messages on screen.
+     */
+    holdSeals?: boolean;
     /**
      * Our own send, stored before any relay has it. Every other write was READ
      * from a relay, which is proof the rumor landed (see `outgoing.ts`).
@@ -1193,7 +1272,7 @@ export function writeRumors(
   const channels = new Set(chat.map((o) => o.channelIdHex).filter(Boolean));
   notePresence(communityIdHex, chat);
   const announced = announceFreshChat(chat);
-  return writeStored(communityIdHex, chat).then((stored) => {
+  return writeStored(communityIdHex, chat, undefined, true, holdSeals).then((stored) => {
     // Before the ring: the read it prompts finds them stored (or, failed, not at all).
     settlePendingChat(announced);
     if (ring && stored && channels.size > 0) emitWireScopes([...channels].map((id) => `c2:${id}`));
@@ -1454,6 +1533,13 @@ export interface StreamCursor {
   /** No relay had deeper history past `oldest` — stop issuing older-backfills. */
   exhausted: boolean;
   /**
+   * When (corrected clock, secs) the last round that read the newest region through to
+   * the present began. Anything published since is dated no earlier than this less the
+   * skew allowance, so the next newest read starts from the later of this and `newest`:
+   * a quiet channel's last page is not downloaded again every round.
+   */
+  readAt?: number;
+  /**
    * A bridge left unfinished: `[until, top]` is read, `(newest, until)` is still
    * owed. Lets a gap too big for one round be filled across rounds instead of
    * re-reading its top every time.
@@ -1524,6 +1610,8 @@ export function updateStreamCursor(
     };
     const streams = patch.streams ?? prev?.streams;
     if (streams !== undefined) next.streams = streams;
+    const readAt = Math.max(prev?.readAt ?? 0, patch.readAt ?? 0);
+    if (readAt > 0) next.readAt = readAt;
     const bridge = patch.bridge === null ? undefined : (patch.bridge ?? prev?.bridge);
     if (bridge && next.newest > 0 && bridge.until > next.newest) next.bridge = bridge;
     await writeFolded(cursorKey(scope), next);

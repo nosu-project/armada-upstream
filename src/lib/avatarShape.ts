@@ -1,5 +1,6 @@
 import type React from 'react';
 
+import { BoundedMap } from '@/lib/boundedMap';
 import { canvasReadbackIntact } from '@/lib/canvasProbe';
 
 /** Kind-0 `shape`: an emoji used as a mask. Absent/invalid renders a circle. */
@@ -67,6 +68,45 @@ const MASK_FONT_FAMILY = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emo
 const MASK_FONT_SIZE = 256;
 const MASK_FONT = `${MASK_FONT_SIZE}px ${MASK_FONT_FAMILY}`;
 
+/**
+ * Settled masks kept across launches: cutting one is a canvas readback and a PNG
+ * encode, a few hundred ms each on a phone, paid again by every cold start.
+ */
+const STORED_MASKS_KEY = 'armada:emoji-masks';
+/** What the stored masks were cut with: another font stack or browser cuts them again. */
+const storedMasksSig = () => `${MASK_FONT}|${typeof navigator !== 'undefined' ? navigator.userAgent : ''}`;
+/** The stored masks as read once per launch. Emptied on logout, as the purge empties the store. */
+const storedMasks = new BoundedMap<string, string>({
+  name: 'storedEmojiMasks',
+  max: 48,
+  maxSize: 3_000_000,
+  sizeOf: (url) => url.length,
+});
+let storedMasksRead = false;
+
+function readStoredMasks(): BoundedMap<string, string> {
+  if (storedMasksRead) return storedMasks;
+  storedMasksRead = true;
+  try {
+    const raw = localStorage.getItem(STORED_MASKS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as { sig?: unknown; masks?: unknown }) : undefined;
+    if (parsed?.sig === storedMasksSig() && parsed.masks && typeof parsed.masks === 'object') {
+      for (const [emoji, url] of Object.entries(parsed.masks as Record<string, unknown>)) {
+        if (typeof url === 'string' && url.startsWith('data:image/png')) storedMasks.set(emoji, url);
+      }
+    }
+  } catch { /* no storage: masks are cut each launch */ }
+  return storedMasks;
+}
+
+function storeMask(emoji: string, url: string): void {
+  const masks = readStoredMasks();
+  masks.set(emoji, url);
+  try {
+    localStorage.setItem(STORED_MASKS_KEY, JSON.stringify({ sig: storedMasksSig(), masks: Object.fromEntries(masks.entries()) }));
+  } catch { /* quota: the in-memory cache still holds it */ }
+}
+
 /** Bumped when the mask font finishes loading, so drawn avatars recut their masks. */
 let maskFontVersion = 0;
 const maskFontListeners = new Set<() => void>();
@@ -133,10 +173,16 @@ export function getEmojiMaskUrl(emoji: string): string {
     emojiMaskCache.set(emoji, cached);
     return cached;
   }
+  const stored = readStoredMasks().get(emoji);
+  if (stored !== undefined) {
+    emojiMaskCache.set(emoji, stored);
+    return stored;
+  }
   // A provisional mask (font still loading) is cached too: the load's
   // settling clears the cache and bumps the version, so it is recut once.
-  maskFontReady(emoji);
+  const settled = maskFontReady(emoji);
   const url = renderEmojiMask(emoji);
+  if (settled && url) storeMask(emoji, url);
   emojiMaskCache.set(emoji, url);
   if (emojiMaskCache.size > EMOJI_MASK_CACHE_MAX) {
     emojiMaskCache.delete(emojiMaskCache.keys().next().value as string);

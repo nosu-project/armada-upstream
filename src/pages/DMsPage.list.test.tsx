@@ -32,6 +32,7 @@ vi.mock("@/hooks/useCurrentUser", () => ({
 vi.mock("@/hooks/useReadState", () => ({
   useReadState: () => ({ getLastRead: () => 0, markRead: () => {} }),
   useReadStateActions: () => ({ getLastRead: () => 0, markRead: () => {} }),
+  useReadStampsSig: () => "",
   dmReadKey: (peer: string) => `dm:${peer}`,
 }));
 vi.mock("@/hooks/useCall", () => ({
@@ -83,7 +84,7 @@ vi.mock("@/hooks/useDm17", () => ({
   useDm17HistoryIncomplete: () => false,
   useDm17Support: () => true,
 }));
-vi.mock("@/components/auth/LoginArea", () => ({ LoginArea: () => null }));
+vi.mock("@/components/auth/AccountBar", () => ({ AccountBar: () => null }));
 vi.mock("@/components/DisplayName", () => ({
   DisplayName: ({ name }: { name?: string }) => <span>{name}</span>,
 }));
@@ -152,13 +153,13 @@ function conversations(n: number) {
 
 /** Mounted conversation rows (each ConversationRow renders one button). */
 function rowCount(container: HTMLElement): number {
-  return container.querySelectorAll("button.clip-corner").length;
+  return container.querySelectorAll("button[data-conversation]").length;
 }
 
 /** Unmounted rows still showing their spacer. */
 function placeholderCount(container: HTMLElement): number {
   return [...container.querySelectorAll("div[aria-hidden]")].filter(
-    (el) => (el as HTMLElement).style.height === "68px",
+    (el) => (el as HTMLElement).style.height === "64px",
   ).length;
 }
 

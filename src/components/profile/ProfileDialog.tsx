@@ -118,6 +118,7 @@ const MENU_PARTS = {
   Sub: DropdownMenuSub,
   SubTrigger: DropdownMenuSubTrigger,
   SubContent: DropdownMenuSubContent,
+  Separator: DropdownMenuSeparator,
 };
 
 export function ProfileDialog({ pubkey, onClose }: { pubkey: string; onClose: () => void }) {
@@ -336,7 +337,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
         size="icon"
         variant="ghost"
         aria-label={intl.formatMessage({ id: "profileDialog.close", defaultMessage: "Close profile" })}
-        className="absolute right-3 top-3 z-10 size-9 touch:size-11 clip-corner-lg bg-background/60 backdrop-blur-sm hover:bg-background/80"
+        className="absolute right-3 top-3 z-10 clip-corner-lg bg-background/60 backdrop-blur-sm hover:bg-background/80"
         onClick={onClose}
       >
         <X className="size-5" />
@@ -388,7 +389,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                       <Button
                         size="sm"
                         variant="secondary"
-                        className="clip-corner-lg h-9 touch:h-11"
+                        className="clip-corner-lg h-8 touch:h-11"
                         onClick={() => setThemeEditorOpen(true)}
                       >
                         <Palette className="size-4 mr-1.5" />
@@ -397,7 +398,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                       <Button
                         size="sm"
                         variant="secondary"
-                        className="clip-corner-lg h-9 touch:h-11"
+                        className="clip-corner-lg h-8 touch:h-11"
                         onClick={() => setEditOpen(true)}
                       >
                         <Pencil className="size-4 mr-1.5" />
@@ -407,7 +408,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                   ) : (
                     <>
                       {user && npub && !config.dmsDisabled && (
-                        <Button size="sm" className="clip-corner-lg h-9 touch:h-11" onClick={openDm}>
+                        <Button size="sm" className="clip-corner-lg h-8 touch:h-11" onClick={openDm}>
                           <MessageSquare className="size-4 mr-1.5" />
                           <FormattedMessage id="profileDialog.message" defaultMessage="Message" />
                         </Button>
@@ -416,7 +417,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                         <Button
                           size="sm"
                           variant={isFollowing ? "secondary" : "default"}
-                          className="clip-corner-lg h-9 touch:h-11"
+                          className="clip-corner-lg h-8 touch:h-11"
                           disabled={followPending}
                           onClick={() => void toggleFollow()}
                         >
@@ -432,7 +433,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                               size="icon"
                               variant="secondary"
                               aria-label={intl.formatMessage({ id: "profileDialog.moreActions", defaultMessage: "More actions" })}
-                              className="size-9 touch:size-11 clip-corner-lg"
+                              className="size-8 touch:size-11 clip-corner-lg"
                             >
                               <MoreHorizontal className="size-4" />
                             </Button>
@@ -458,7 +459,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                     <Button
                       size="icon"
                       variant="secondary"
-                      className="size-9 touch:size-11 clip-corner-lg"
+                      className="size-8 touch:size-11 clip-corner-lg"
                       asChild
                     >
                       <a href={dittoHref} target="_blank" rel="noopener noreferrer" title={intl.formatMessage({ id: "profileDialog.viewOnDitto", defaultMessage: "View on Ditto" })} aria-label={intl.formatMessage({ id: "profileDialog.viewOnDitto", defaultMessage: "View on Ditto" })}>
@@ -487,7 +488,7 @@ function ProfileView({ pubkey, onClose }: { pubkey: string; onClose: () => void 
                 <button
                   type="button"
                   onClick={copyNpub}
-                  className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                  className="relative mt-0.5 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-3.5"
                   title={intl.formatMessage({ id: "profileDialog.copyNpub", defaultMessage: "Copy npub" })}
                 >
                   <span className="font-mono">{shortNpub}</span>
@@ -745,7 +746,7 @@ function BadgeTile({ badge }: { badge: ProfileBadge }) {
   const href = naddr ? dittoNip19Url(naddr) : undefined;
   // Badge art is often a Blossom blob, so walk the viewer's servers first.
   const placeholder = (
-    <div className="size-14 mx-auto rounded-lg border border-border bg-gradient-to-br from-primary/10 via-primary/5 to-transparent flex items-center justify-center">
+    <div className="size-14 mx-auto rounded-lg border border-chrome bg-gradient-to-br from-primary/10 via-primary/5 to-transparent flex items-center justify-center">
       <Award className="size-7 text-primary/30" />
     </div>
   );
@@ -799,7 +800,7 @@ function SharedFollowersCard({
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="mt-1.5 text-xs text-primary hover:underline"
+          className="relative mt-1.5 text-xs text-primary hover:underline touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-3.5"
         >
           <FormattedMessage id="profileDialog.viewAll" defaultMessage="View all {count}" values={{ count: shared.length }} />
         </button>
@@ -829,7 +830,7 @@ function PersonRow({ pubkey }: { pubkey: string }) {
       <button
         type="button"
         onClick={() => openProfile(npub ?? pubkey)}
-        className="flex w-full items-center gap-2 clip-corner px-2 py-1.5 touch:py-2.5 hover:bg-secondary transition-colors min-w-0 text-left"
+        className="flex w-full items-center gap-2 clip-corner px-2 py-1.5 touch:min-h-11 touch:py-2.5 hover:bg-secondary transition-colors min-w-0 text-left"
       >
         <UserAvatar pubkey={pubkey} metadata={metadata} imeta={author.data?.imeta?.picture} name={name} alt="" className="size-7 shrink-0" fallbackClassName="text-xs" />
         <span className="text-sm truncate"><DisplayName pubkey={pubkey} name={name} tags={author.data?.event?.tags ?? NO_TAGS} metadata={metadata} /></span>

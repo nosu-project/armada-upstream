@@ -130,14 +130,19 @@ export function guestbookWalked(community: Community): boolean {
   return walkedPlanes.has(guestbookPlaneKey(community));
 }
 
-function useGuestbookWalked(community: Community | undefined): boolean {
+export function useGuestbookWalked(community: Community | undefined): boolean {
   return useSyncExternalStore(
-    (l) => {
-      walkedListeners.add(l);
-      return () => walkedListeners.delete(l);
-    },
+    subscribeWalked,
     () => Boolean(community && walkedPlanes.has(guestbookPlaneKey(community))),
   );
+}
+
+/** Module-level, so callers' renders don't resubscribe. */
+function subscribeWalked(l: () => void): () => void {
+  walkedListeners.add(l);
+  return () => {
+    walkedListeners.delete(l);
+  };
 }
 
 /** Planes this session already restored a Join on: once a session per plane (Vector `JoinAnnounced`). */
@@ -296,7 +301,7 @@ export function useMemberStanding(community: Community | undefined) {
 
 /**
  * `poll: false` for a background reader: it is still woken by every stored write
- * (`c2gb`), but leaves the minutely relay sweep to an open page.
+ * (`c2gb`), but leaves the relay sweep to an open page.
  */
 export function useGuestbook(community: Community | undefined, { poll = true }: { poll?: boolean } = {}) {
   const { nostr } = useNostr();
@@ -313,7 +318,9 @@ export function useGuestbook(community: Community | undefined, { poll = true }: 
     queryKey,
     enabled: Boolean(community),
     staleTime: 30_000,
-    refetchInterval: poll ? 60_000 : false,
+    // A floor under the live `c2gb` sub, as the control-plane sweep is: on a phone each
+    // poll wakes the radio for every relay, so not more often than that sweep.
+    refetchInterval: poll ? 5 * 60_000 : false,
     queryFn: async () => {
       // Return the STORE read; the network sweep runs in the background and merges
       // via onFresh. Awaiting it stranded reads (incl. useSelfRemove's refetch)

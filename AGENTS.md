@@ -203,6 +203,16 @@ reports.
 - **A session memo holding decrypted data is cleared in `purgeClientStorage`**
   (before and after the purge). Otherwise logout leaves plaintext in memory and
   the next account can read it.
+- **The Android notification config crosses the bridge in planes, and a change
+  sends only its plane** (`nativeNotificationConfig.ts`; the plugin applies a
+  delta only to the revision it was built on). Data shared by a community's
+  channels is written once (`nativeConcordConfig.ts` / `ConcordConfig.java`):
+  repeated per channel it made the config 3 MB, re-sent every ~20 s, rewritten
+  to SharedPreferences and reparsed each time. Keep plane values memoized (the
+  sender fingerprints them per object), and don't let the configure effect
+  depend on anything that changes while the config doesn't (the 15 s health
+  poll did). `NativeConfigBenchmarkTest` and `nativeNotificationConfig.perf.test.ts`
+  measure it.
 - **The notification service must not reconnect on a configure.** A config
   reload keeps live sockets and the signer and re-sends only changed
   subscriptions. After AUTH it re-sends only the walled subscriptions. NIP-42
@@ -732,12 +742,12 @@ different engine per platform:
 
 | Platform | Engine |
 |----------|--------|
-| Web | `IndexedDBArmadaDB` (Nostrify's `NIndexedDB` per tenant) |
+| Web | `NativeArmadaDB` → `postMessage` → `IndexedDBArmadaDB` (Nostrify's `NIndexedDB` per tenant) in a dedicated worker (`WorkerArmadaDB.ts`, `indexedDBServer.ts`); on the page's thread if the worker can't run, and always in the service worker |
 | **Android** | `NativeArmadaDB` → `ArmadaDbPlugin` → **Kotlin** (`android/…/app/db/`) |
 | **iOS** | `NativeArmadaDB` → `ArmadaDbPlugin` → **Swift** (`ios/ArmadaDB/`) |
 | **Desktop** | `NativeArmadaDB` → Electron IPC → `SqliteArmadaDB` on `node:sqlite`, in the main process (`electronMain.ts`, `nodeSqlDriver.ts`) |
 
-All three native rows are the SAME JS adapter with a different transport under
+All four rows are the SAME JS adapter with a different transport under
 it, so the write coalescing, the KV `kvOps` batching and the read-your-writes
 ordering are written once. A new platform adds a bridge, not an adapter — though
 one whose background writer needs the query engine in-process (Android's

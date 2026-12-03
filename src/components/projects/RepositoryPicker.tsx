@@ -56,7 +56,7 @@ export function OwnerAvatar({ pubkey, className }: { pubkey: string; className?:
       metadata={author.data?.metadata}
       imeta={author.data?.imeta?.picture}
       name={name}
-      className={cn("size-8 shrink-0 border border-border/60", className)}
+      className={cn("size-8 shrink-0 border border-chrome", className)}
       fallbackClassName="text-3xs font-semibold"
     />
   );
@@ -90,7 +90,7 @@ function RepositoryRow({ repository, connected, onSelect }: { repository: GitRep
       disabled={connected}
       onClick={onSelect}
       className={cn(
-        "flex w-full min-w-0 items-center gap-2.5 clip-corner px-2.5 py-2 text-left transition-colors",
+        "flex w-full min-w-0 items-center gap-2.5 clip-corner px-2.5 py-2 touch:min-h-11 text-left transition-colors",
         connected ? "opacity-50" : "hover:bg-foreground/[0.05]",
       )}
     >
@@ -180,7 +180,7 @@ export function RepositoryPicker({ connectedCoordinates, onSelect, autoFocus = t
               <button
                 type="button"
                 aria-label={intl.formatMessage({ id: "repositoryPicker.whatCanIPaste", defaultMessage: "What can I paste?" })}
-                className="flex size-9 touch:size-11 shrink-0 items-center justify-center clip-corner-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                className="flex size-8 touch:size-11 shrink-0 items-center justify-center clip-corner-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
               >
                 <HelpCircle className="size-4" />
               </button>
@@ -202,7 +202,7 @@ export function RepositoryPicker({ connectedCoordinates, onSelect, autoFocus = t
             type="button"
             disabled={resolving}
             onClick={() => void resolveAddress()}
-            className="flex w-full min-w-0 items-center gap-2.5 clip-corner px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.05]"
+            className="flex w-full min-w-0 items-center gap-2.5 clip-corner px-2.5 py-2 touch:min-h-11 text-left transition-colors hover:bg-foreground/[0.05]"
           >
             <span className="flex size-8 shrink-0 items-center justify-center clip-corner bg-muted/60">
               {resolving ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : <FolderGit2 className="size-4 text-muted-foreground" />}

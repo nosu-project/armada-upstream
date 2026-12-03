@@ -5,6 +5,9 @@
  */
 import { getArmadaDB } from "@/lib/db/armadaDB";
 import { perfCount, perfTime } from "@/lib/perf";
+import { BoundedMap } from "@/lib/boundedMap";
+import { controlFoldCodec } from "@/concord/lib/controlFoldCodec";
+import { onBootGateOpen } from "@/lib/bootGate";
 
 const KEY_PREFIX = "folded:";
 
@@ -85,6 +88,30 @@ export function encode(value: unknown): string {
 }
 
 /**
+ * A stored form for the folds under one key prefix: what's written is
+ * `toStored(value)`, and a read hands back `fromStored(decoded)`. For folds that
+ * carry what they can rebuild.
+ */
+export interface FoldCodec {
+  toStored(value: unknown): unknown;
+  fromStored(value: unknown): unknown;
+  /** A snapshot in an older stored form, rewritten in this one once read. */
+  outdated?(value: unknown): boolean;
+}
+const CODECS: ReadonlyArray<[prefix: string, codec: FoldCodec]> = [["concord2-fold:", controlFoldCodec]];
+
+function codecFor(key: string): FoldCodec | undefined {
+  for (const [prefix, codec] of CODECS) if (key.startsWith(prefix)) return codec;
+  return undefined;
+}
+
+/** {@link encode} of `key`'s stored form. */
+export function encodeFold(key: string, value: unknown): string {
+  const codec = codecFor(key);
+  return encode(codec && value !== undefined ? codec.toStored(value) : value);
+}
+
+/**
  * Deserialize a string produced by {@link encode}, or undefined on failure.
  * The walk starts at the parse result itself: the ROOT may be a tagged value
  * (`rekey.ts` persists a bare `Uint8Array`).
@@ -103,23 +130,24 @@ export function decode<T>(json: string): T | undefined {
  * would flood the Android bridge and wake every listener. LRU-bounded, since
  * each entry is a full encoding; an evicted key only costs one redundant write.
  */
-const knownEncoding = new Map<string, string>();
+const knownEncoding = new BoundedMap<string, string>({
+  name: "foldedEncodings",
+  max: 4096,
+  // Folds run to hundreds of KB each; one per joined community adds up on a phone.
+  maxSize: 8_000_000,
+  sizeOf: (json) => json.length,
+  touchOnGet: false,
+  // A shared hit is validated against this encoding, so it goes with it.
+  onEvict: (_json, key) => sharedDecoded.delete(key),
+});
 /**
  * Reads of a key still waiting on storage. A write waits for one, so it compares
  * against what the read finds: a fold recomputed at boot before its saved copy has
  * been read back is usually that same copy, and rewriting it costs a full write.
  */
 const readsInFlight = new Map<string, Promise<unknown>>();
-const KNOWN_ENCODING_MAX = 4096;
-
 function rememberEncoding(key: string, json: string): void {
-  knownEncoding.delete(key);
   knownEncoding.set(key, json);
-  if (knownEncoding.size <= KNOWN_ENCODING_MAX) return;
-  const oldest = knownEncoding.keys().next().value as string;
-  knownEncoding.delete(oldest);
-  // A shared hit is validated against this encoding, so it goes with it.
-  sharedDecoded.delete(oldest);
 }
 
 /** The keys (as callers spell them) of every fold starting with `prefix`. */
@@ -146,9 +174,15 @@ export async function readFolded<T>(key: string): Promise<T | undefined> {
     // A write during the read is newer than what the read saw.
     if (typeof json === "string" && knownEncoding.get(key) === before) rememberEncoding(key, json);
     // A non-string (undefined normalized to null) reads as a miss.
-    return typeof json === "string"
-      ? await perfTime("fold.decode", async () => decode<T>(json), () => json.length, "chars")
-      : undefined;
+    if (typeof json !== "string") return undefined;
+    const decoded = await perfTime("fold.decode", async () => decode<unknown>(json), () => json.length, "chars");
+    const codec = codecFor(key);
+    if (!codec || decoded === undefined) return decoded as T | undefined;
+    const outdated = codec.outdated?.(decoded) ?? false;
+    const value = codec.fromStored(decoded);
+    // Once, after the first paint: a fold nobody opens never refolds, so its old form would stay.
+    if (outdated) onBootGateOpen(() => void writeFolded(key, value));
+    return value as T;
   } catch {
     return undefined;
   }
@@ -189,6 +223,11 @@ export async function readFoldedShared<T>(key: string): Promise<T | undefined> {
   return (await pending) as T | undefined;
 }
 
+/** A fold now on screen: its queued read crosses next (see `ArmadaKV.prioritize`). */
+export function prioritizeFold(key: string): void {
+  getArmadaDB().kv.prioritize?.(foldedKey(key));
+}
+
 const sharedInFlight = new Map<string, Promise<unknown>>();
 /** Keys a shared read found empty, until the next write of the key. */
 const sharedMissing = new Set<string>();
@@ -227,7 +266,7 @@ export async function writeFolded(key: string, value: unknown, encoded?: string)
   try {
     const reading = readsInFlight.get(key);
     if (reading) await reading.catch(() => undefined);
-    const json = encoded ?? encode(value);
+    const json = encoded ?? encodeFold(key, value);
     if (knownEncoding.get(key) === json) return;
     // Set before the await so concurrent identical writes collapse to one.
     rememberEncoding(key, json);

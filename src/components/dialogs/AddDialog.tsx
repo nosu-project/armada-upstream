@@ -32,6 +32,7 @@ import { nip29GroupPath, parseGroupAddress, parseGroupNaddr } from "@/lib/nip29"
 import { bridgePortalUrl, normalizeRelayUrl, relayToHttpUrl, relayToRouteParam } from "@/lib/platform";
 
 import { cn } from "@/lib/utils";
+import { LabelledRule } from "@/components/ui/labelled-rule";
 
 interface AddDialogProps {
   open: boolean;
@@ -79,7 +80,7 @@ export function AddBody({ onDone }: { onDone: () => void }) {
             navigate("/create");
             onDone();
           }}
-          className="h-12 w-full clip-corner-lg text-base font-medium"
+          className="w-full text-base font-medium"
         >
           <ShieldCheck className="size-4 mr-2" />
           <FormattedMessage id="addDialog.createCommunity" defaultMessage="Create encrypted community" />
@@ -98,13 +99,9 @@ function ImportFromDiscordSection({ onOpen }: { onOpen: () => void }) {
 
   return (
     <div className="w-full max-w-sm space-y-2">
-      <div className="flex items-center gap-3">
-        <span className="h-px flex-1 bg-border" />
-        <span className="text-2xs uppercase tracking-wider text-muted-foreground">
-          <FormattedMessage id="addDialog.or" defaultMessage="or" />
-        </span>
-        <span className="h-px flex-1 bg-border" />
-      </div>
+      <LabelledRule>
+        <FormattedMessage id="addDialog.or" defaultMessage="or" />
+      </LabelledRule>
       <ImportFromDiscordButton onOpen={onOpen} />
     </div>
   );
@@ -374,7 +371,7 @@ function EscapeHatch({ onDone }: { onDone: () => void }) {
       <CollapsibleTrigger asChild>
         <button
           type="button"
-          className="mx-auto flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+          className="relative mx-auto flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground touch:after:absolute touch:after:inset-x-0 touch:after:-inset-y-3.5"
         >
           <Link2 className="size-3.5" />
           <FormattedMessage id="addDialog.haveInvite" defaultMessage="Have an invite or server URL?" />
@@ -409,7 +406,7 @@ function EscapeHatch({ onDone }: { onDone: () => void }) {
                 <TooltipTrigger asChild>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     size="icon"
                     className="shrink-0"
                     aria-label={intl.formatMessage({ id: "addDialog.pasteFromClipboard", defaultMessage: "Paste from clipboard" })}

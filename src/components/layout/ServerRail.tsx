@@ -1,4 +1,5 @@
-import { Bell, Bluetooth, CheckCheck, Compass, Folder, FolderMinus, FolderOpen, Headphones, Lock, LogOut, MailPlus, MessageSquare, PanelLeftDashed, Pencil, Plus, Settings, Trash2 } from "lucide-react";
+import { CheckCheck, Compass, Folder, FolderMinus, FolderOpen, Headphones, Lock, LogOut, MessageSquare, PanelLeftDashed, Pencil, Plus, Settings, Trash2 } from "lucide-react";
+import { useMergedRefs, useScrollFade } from "@/hooks/useScrollFade";
 import { nip19 } from "nostr-tools";
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -30,7 +31,6 @@ import { CommunityListLocked } from "@/concord/components/CommunityListLocked";
 import { useCommunityManagement } from "@/concord/hooks/useCommunityActions";
 import { useCommunity, useIsExcluded, useLiveCommunities } from "@/concord/hooks/useCommunityList";
 import { useChannels, useControlFold } from "@/concord/hooks/useControlPlane";
-import { useConcordMentions } from "@/concord/hooks/useConcordMentions";
 import { useConcordUnread } from "@/concord/hooks/useConcordUnread";
 import { useInviteInbox } from "@/concord/hooks/useDirectInvites";
 import { useCommunityIcon } from "@/concord/hooks/useCommunityIcon";
@@ -317,40 +317,6 @@ const RailItemUnreadProbe = memo(function RailItemUnreadProbe({
   return <Concord2UnreadProbe communityId={item.communityId} onChange={onChange} />;
 }, (a, b) => a.report === b.report && a.item.key === b.item.key && railItemSig(a.item) === railItemSig(b.item));
 
-const ServerMentionProbe = memo(function ServerMentionProbe({
-  url,
-  onChange,
-}: {
-  url: string;
-  onChange: (key: string, mention: boolean) => void;
-}) {
-  const { user } = useCurrentUser();
-  const { data: groups } = useRelayGroups(user ? url : undefined);
-  const groupIds = useMemo(() => (groups ?? []).map((group) => group.id), [groups]);
-  const { anyMention } = useRelayUnread(user ? url : undefined, groupIds);
-  useEffect(() => onChange(url, anyMention), [url, anyMention, onChange]);
-  useEffect(() => () => onChange(url, false), [url, onChange]);
-  return null;});
-
-
-const ConcordMentionProbe = memo(function ConcordMentionProbe({
-  communityId,
-  onChange,
-}: {
-  communityId: string;
-  onChange: (key: string, mention: boolean) => void;
-}) {
-  const community = useCommunity(communityId);
-  const channels = useChannels(community, false);
-  // Follows the community's dedicated Mentions read stamp, so clearing the Bell
-  // doesn't mark every mentioned channel read.
-  const { hasNew: mention } = useConcordMentions(community, channels);
-  const key = concordKey(communityId);
-  useEffect(() => onChange(key, mention), [key, mention, onChange]);
-  useEffect(() => () => onChange(key, false), [key, onChange]);
-  return null;});
-
-
 function FolderMiniGrid({ items }: { items: RailItem[] }) {
   return (
     <span className="grid size-12 grid-cols-2 grid-rows-2 gap-1 clip-corner-lg bg-secondary/80 p-1.5">
@@ -523,14 +489,12 @@ const ServerButton = memo(function ServerButton({
       <span
         className={cn(
           "absolute -left-2 w-[3px] bg-primary transition-all",
-          isActive ? "h-12 opacity-100" : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
+          isActive ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]" : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
         )}
       />
-      {/* Glow is a drop-shadow on the wrapper so it traces the clip-path (box-shadow would be clipped). */}
       <span
         className={cn(
           "relative block size-12 transition-all duration-150",
-          isActive && "[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
           highlight && "rounded-xl ring-2 ring-primary scale-110",
         )}
       >
@@ -778,7 +742,7 @@ const Concord2Button = memo(function Concord2Button({
                   className={cn(
                     "absolute -left-2 w-[3px] bg-primary transition-all",
                     isActive
-                      ? "h-12 opacity-100"
+                      ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
                       : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
                   )}
                 />
@@ -955,7 +919,7 @@ const DmButton = memo(function DmButton({
                       className={cn(
                         "absolute -left-2 w-[3px] bg-primary transition-all",
                         isActive
-                          ? "h-12 opacity-100"
+                          ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
                           : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
                       )}
                     />
@@ -1086,13 +1050,12 @@ const RecentDmButton = memo(function RecentDmButton({
                       className={cn(
                         "absolute -left-2 w-[3px] bg-primary transition-all",
                         isActive
-                          ? "h-12 opacity-100"
+                          ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
                           : "h-2 opacity-0 group-hover:h-6 group-hover:opacity-60",
                       )}
                     />
                     <span className={cn(
                       "relative block size-12 transition-all duration-150",
-                      isActive && "[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
                     )}>
                       <DmAvatar
                         peers={item.peers}
@@ -1226,7 +1189,7 @@ function RailFolder({
                 className={cn(
                   "absolute -left-2 w-[3px] bg-primary transition-all",
                   !open && active
-                    ? "h-12 opacity-100"
+                    ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
                     : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
                 )}
               />
@@ -1307,7 +1270,7 @@ function RailFolder({
   return (
     <div
       className={cn(
-        "flex flex-col items-center gap-4 sidebar:gap-5 shrink-0 rounded-2xl bg-secondary/40 px-1.5 py-1.5 transition-colors",
+        "flex flex-col items-center gap-3 shrink-0 clip-panel [--pad:0.375rem] bg-secondary/40 p-1.5 transition-colors",
         // Frozen slot geometry must not change mid-gesture.
         dragging && "opacity-40",
       )}
@@ -1400,6 +1363,7 @@ function ServerRailInner({
   // Received Concord invites (CORD-05 §6); shown only while some are pending.
   const { items: inviteItems, requests: inviteRequests, unreadCount: inviteUnread } = useInviteInbox();
   const pendingInvites = inviteItems.length + inviteRequests.length;
+  const showMessages = !config.dmsDisabled || pendingInvites > 0 || mesh.available;
   const { mutateAsync: updateList } = useUpdateUserGroupList();
   const concord = useLiveCommunities();
   const [addOpen, setAddOpen] = useState(false);
@@ -1447,16 +1411,6 @@ function ServerRailInner({
   // Servers from the user's kind 10009 list.
   const servers = useNip29Servers();
 
-  // Notification Center collects mentions and invites only (DMs have their own).
-  const [mentionBySpace, setMentionBySpace] = useState<Record<string, boolean>>({});
-  const reportMention = useCallback((key: string, mention: boolean) => {
-    setMentionBySpace((current) => {
-      if (current[key] === mention) return current;
-      return { ...current, [key]: mention };
-    });
-  }, []);
-  const hasUnreadNotifications =
-    inviteUnread > 0 || Object.values(mentionBySpace).some(Boolean);
 
   // Rail DMs have no source list — the arrangement IS the record.
   const railDms = useMemo(
@@ -1675,24 +1629,8 @@ function ServerRailInner({
   const draggable = items.length > 1;
   const reachZone = !useSideBySideLayout();
 
-  // The Settings footer divider only shows when content is scrolled off below.
-  const [contentBelow, setContentBelow] = useState(false);
-  useEffect(() => {
-    const nav = navRef.current;
-    if (!nav) return;
-    const measure = () =>
-      setContentBelow(nav.scrollHeight - nav.scrollTop - nav.clientHeight > 1);
-    measure();
-    nav.addEventListener("scroll", measure, { passive: true });
-    if (typeof ResizeObserver === "undefined") return () => nav.removeEventListener("scroll", measure);
-    const ro = new ResizeObserver(measure);
-    ro.observe(nav);
-    for (const child of Array.from(nav.children)) ro.observe(child);
-    return () => {
-      nav.removeEventListener("scroll", measure);
-      ro.disconnect();
-    };
-  }, [renderNodes, user, mesh.available, pendingInvites, recentDms.length]);
+  const fadeRef = useScrollFade<HTMLElement>();
+  const navRefs = useMergedRefs<HTMLElement>(railDrag.attachContainer, fadeRef);
 
   const draggedItem =
     dragSource?.kind === "item" ? (liveByKey.get(dragSource.key) ?? null) : null;
@@ -1787,12 +1725,12 @@ function ServerRailInner({
     <div
       ref={railRef}
       className={cn(
-        "flex flex-col items-center w-[60px] touch:w-[72px] sidebar:w-[72px] shrink-0 overflow-hidden bg-chrome-deep select-none",
+        "flex flex-col items-center w-[60px] touch:w-[72px] sidebar:w-[72px] shrink-0 overflow-hidden select-none",
         className,
       )}
     >
       <nav
-        ref={railDrag.attachContainer}
+        ref={navRefs}
         aria-label={intl.formatMessage({ id: "serverRail.servers", defaultMessage: "Servers" })}
         data-rail-scroller=""
         // Suppress native HTML5 drag, which hijacks the custom reorder gesture.
@@ -1804,10 +1742,11 @@ function ServerRailInner({
         className={cn(
           // `overflow-x-clip` is required: `overflow-y-auto` alone computes overflow-x
           // to `auto`, giving a horizontal scrollbar in the narrow rail.
-          "flex flex-col items-center gap-4 sidebar:gap-5 w-full flex-1 min-h-0",
-          "overflow-y-auto overflow-x-clip [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          "flex flex-col items-center gap-3 w-full flex-1 min-h-0",
+          "overflow-y-auto overflow-x-clip scrollbar-hidden",
           "pt-[calc(0.75rem+var(--safe-area-inset-top,env(safe-area-inset-top,0px)))]",
-          "relative pb-2",
+          // The fade overlays are flex items, so they cancel the column's gap too.
+          "relative pb-2 scroll-fade [--fade-gap:0.75rem]",
           "touch:touch-none",
           reordering && "overflow-hidden",
         )}
@@ -1820,112 +1759,8 @@ function ServerRailInner({
             style={{ top: dropPlan.indicatorY - 1 }}
           />
         )}
-        {user && servers.map((url) => (
-          <ServerMentionProbe key={`mention:${url}`} url={url} onChange={reportMention} />
-        ))}
-        {user && concord.map((entry) => (
-          <ConcordMentionProbe
-            key={`mention:c2:${entry.community_id}`}
-            communityId={entry.community_id}
-            onChange={reportMention}
-          />
-        ))}
-
-        {/* Mesh only where it can run (Android with BLE). */}
-        {user && mesh.available && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <NavLink
-                to="/mesh"
-                aria-label={intl.formatMessage({ id: "serverRail.nearbyMesh", defaultMessage: "Nearby mesh" })}
-                onClick={() => {
-                  onPressedFor("nav:mesh")();
-                  onNavigate?.();
-                }}
-                className="group relative flex items-center justify-center shrink-0"
-              >
-                <span
-                  className={cn(
-                    "absolute -left-2 w-[3px] bg-primary transition-all",
-                    "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
-                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100",
-                    pendingNav === "nav:mesh" && "h-12 opacity-100",
-                  )}
-                />
-                <span
-                  className={cn(
-                    "relative block size-12 transition-all duration-150",
-                    "group-aria-[current=page]:[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "flex items-center justify-center size-12 clip-corner-lg transition-all duration-150",
-                      "bg-muted text-primary opacity-50 saturate-50",
-                      "group-hover:opacity-100 group-hover:saturate-100",
-                      "group-aria-[current=page]:opacity-100 group-aria-[current=page]:saturate-100",
-                      pendingNav === "nav:mesh" && "opacity-100 saturate-100",
-                    )}
-                  >
-                    <Bluetooth className="size-5" />
-                  </span>
-                </span>
-              </NavLink>
-            </TooltipTrigger>
-            <RailTooltipContent side="right" className="font-medium">
-              <FormattedMessage id="serverRail.nearbyMesh" defaultMessage="Nearby mesh" />
-            </RailTooltipContent>
-          </Tooltip>
-        )}
-
-        {user && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <NavLink
-                to="/notifications"
-                aria-label={intl.formatMessage({ id: "serverRail.notifications", defaultMessage: "Notifications" })}
-                onClick={() => {
-                  onPressedFor("nav:notifications")();
-                  onNavigate?.();
-                }}
-                className="group relative flex items-center justify-center shrink-0"
-              >
-                <span
-                  className={cn(
-                    "absolute -left-2 w-[3px] bg-primary transition-all",
-                    "h-2 opacity-0 group-hover:h-6 group-hover:opacity-60",
-                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100",
-                    pendingNav === "nav:notifications" && "h-12 opacity-100",
-                  )}
-                />
-                <span className={cn(
-                  "relative block size-12 transition-all duration-150",
-                  "group-aria-[current=page]:[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
-                )}>
-                  <span className={cn(
-                    "flex size-12 items-center justify-center clip-corner-lg bg-muted text-primary opacity-50 saturate-50 transition-all duration-150",
-                    "group-hover:opacity-100 group-hover:saturate-100",
-                    "group-aria-[current=page]:opacity-100 group-aria-[current=page]:saturate-100",
-                    pendingNav === "nav:notifications" && "opacity-100 saturate-100",
-                  )}>
-                    <Bell className="size-5" />
-                  </span>
-                  {hasUnreadNotifications && (
-                    <span
-                      className="absolute -top-0.5 -right-0.5 z-10 size-3 rounded-full bg-primary ring-2 ring-background group-aria-[current=page]:hidden"
-                      aria-label={intl.formatMessage({ id: "serverRail.unreadNotifications", defaultMessage: "Unread notifications" })}
-                    />
-                  )}
-                </span>
-              </NavLink>
-            </TooltipTrigger>
-            <RailTooltipContent side="right" className="font-medium">
-              <FormattedMessage id="serverRail.notifications" defaultMessage="Notifications" />
-            </RailTooltipContent>
-          </Tooltip>
-        )}
-
-        {user && !config.dmsDisabled && (
+        {/* Messages also holds invites and the mesh, so it stays while DMs are off but either exists. */}
+        {user && showMessages && (
           <Tooltip>
             <TooltipTrigger asChild>
               <NavLink
@@ -1942,14 +1777,13 @@ function ServerRailInner({
                   className={cn(
                     "absolute -left-2 w-[3px] bg-primary transition-all",
                     "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
-                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100",
-                    pendingNav === "nav:dm" && "h-12 opacity-100",
+                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100 group-aria-[current=page]:shadow-[0_0_8px_hsl(var(--primary)/0.7)]",
+                    pendingNav === "nav:dm" && "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]",
                   )}
                 />
                 <span
                   className={cn(
                     "relative block size-12 transition-all duration-150",
-                    "group-aria-[current=page]:[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
                   )}
                 >
                   <span
@@ -1968,7 +1802,7 @@ function ServerRailInner({
                       <Headphones className="size-2.5" />
                     </span>
                   )}
-                  {hasUnreadDMs && (
+                  {(hasUnreadDMs || inviteUnread > 0) && (
                     <span
                       className="absolute -top-0.5 -right-0.5 z-10 size-3 rounded-full bg-primary ring-2 ring-background group-aria-[current=page]:hidden"
                       aria-label={intl.formatMessage({ id: "serverRail.unreadDirectMessages", defaultMessage: "Unread direct messages" })}
@@ -1979,63 +1813,6 @@ function ServerRailInner({
             </TooltipTrigger>
             <RailTooltipContent side="right" className="font-medium">
               <FormattedMessage id="serverRail.directMessages" defaultMessage="Direct messages" />
-            </RailTooltipContent>
-          </Tooltip>
-        )}
-
-        {user && pendingInvites > 0 && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <NavLink
-                to="/invites"
-                aria-label={intl.formatMessage({ id: "serverRail.invites", defaultMessage: "Invites" })}
-                onClick={() => {
-                  onPressedFor("nav:invites")();
-                  onNavigate?.();
-                }}
-                className="group relative flex items-center justify-center shrink-0"
-              >
-                <span
-                  className={cn(
-                    "absolute -left-2 w-[3px] bg-primary transition-all",
-                    "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
-                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100",
-                    pendingNav === "nav:invites" && "h-12 opacity-100",
-                  )}
-                />
-                <span
-                  className={cn(
-                    "relative block size-12 transition-all duration-150",
-                    "group-aria-[current=page]:[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
-                  )}
-                >
-                  <span
-                    className={cn(
-                      "flex items-center justify-center size-12 clip-corner-lg transition-all duration-150",
-                      "bg-muted text-success opacity-60 saturate-50",
-                      "group-hover:opacity-100 group-hover:saturate-100",
-                      "group-aria-[current=page]:opacity-100 group-aria-[current=page]:saturate-100",
-                      pendingNav === "nav:invites" && "opacity-100 saturate-100",
-                    )}
-                  >
-                    <MailPlus className="size-5" />
-                  </span>
-                  {inviteUnread > 0 && (
-                    <span
-                      className="absolute -top-1 -right-1 z-10 flex min-w-4 h-4 px-1 items-center justify-center rounded-full bg-primary text-primary-foreground text-3xs font-bold leading-none ring-2 ring-background group-aria-[current=page]:hidden"
-                      aria-label={intl.formatMessage(
-                        { id: "serverRail.newInvites", defaultMessage: "{count, plural, one {# new invite} other {# new invites}}" },
-                        { count: inviteUnread },
-                      )}
-                    >
-                      {inviteUnread}
-                    </span>
-                  )}
-                </span>
-              </NavLink>
-            </TooltipTrigger>
-            <RailTooltipContent side="right" className="font-medium">
-              <FormattedMessage id="serverRail.invites" defaultMessage="Invites" />
             </RailTooltipContent>
           </Tooltip>
         )}
@@ -2120,14 +1897,13 @@ function ServerRailInner({
                   className={cn(
                     "absolute -left-2 w-[3px] bg-primary transition-all",
                     "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
-                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100",
-                    pendingNav === "nav:discover" && "h-12 opacity-100",
+                    "group-aria-[current=page]:h-12 group-aria-[current=page]:opacity-100 group-aria-[current=page]:shadow-[0_0_8px_hsl(var(--primary)/0.7)]",
+                    pendingNav === "nav:discover" && "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]",
                   )}
                 />
                 <span
                   className={cn(
                     "relative block size-12 transition-all duration-150",
-                    "group-aria-[current=page]:[filter:drop-shadow(0_0_3px_hsl(var(--primary)/0.6))]",
                   )}
                 >
                   <span
@@ -2155,7 +1931,6 @@ function ServerRailInner({
       <div
         className={cn(
           "flex flex-col items-center shrink-0 w-full pt-3",
-          contentBelow && "border-t border-chrome-divider",
           "pb-[var(--bottom-chrome-pad)] sidebar:pb-[calc(var(--safe-area-pad-bottom-tight,0.25rem)+0.5rem)]",
         )}
       >
