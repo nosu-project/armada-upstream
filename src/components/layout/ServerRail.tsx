@@ -22,6 +22,7 @@ import {
 import { MenuSheetTile } from "@/components/ui/menu-sheet";
 import { ChromeDialogContent, ChromeDialogFooter, ChromeDialogHeader, Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { MAX_RAIL_RECENT_DMS } from "@/contexts/AppContext";
 import { useAppContext } from "@/hooks/useAppContext";
@@ -72,6 +73,7 @@ import {
   mergeLayout,
   normalizeLayout,
   planDrop,
+  planGridDrop,
   railDmPubkeys,
   renameFolder,
 } from "@/lib/railLayout";
@@ -81,6 +83,7 @@ import { cn } from "@/lib/utils";
 import type {
   RailDragSource,
   RailDropPlan,
+  RailGridTile,
   RailLayoutNode,
   RailSlot,
 } from "@/lib/railLayout";
@@ -97,7 +100,8 @@ const RAIL_MESSAGES = defineMessages({
 });
 
 function RailTooltipContent({ className, ...props }: React.ComponentProps<typeof TooltipContent>) {
-  return <TooltipContent className={cn("rail-tooltip-content", className)} {...props} />;
+  // Above popovers (z-[260]): an open folder's grid is one, beside the rail where these open.
+  return <TooltipContent className={cn("rail-tooltip-content z-[265]", className)} {...props} />;
 }
 
 function relayHost(url: string): string {
@@ -392,6 +396,50 @@ function ghostTransform(x: number, y: number): string {
 
 function sameDropPlan(a: RailDropPlan | null, b: RailDropPlan | null): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * A folder's open grid, measured at pickup. Its tiles hold still within it, but the grid
+ * follows its folder as the rail scrolls under a drag, so its position is read at each aim.
+ */
+interface OpenGrid {
+  folderId: string;
+  grid: HTMLElement;
+  /** The popover around the grid: a drop anywhere on it lands in the grid. */
+  area: HTMLElement;
+  /** Relative to the grid's top-left corner. */
+  tiles: RailGridTile[];
+}
+
+/** The open folder grid holding `key`, or null when it's in none. */
+function measureOpenGrid(key: string): OpenGrid | null {
+  for (const grid of document.querySelectorAll<HTMLElement>("[data-rail-grid]")) {
+    const folderId = grid.dataset.railGrid;
+    const anchors = Array.from(grid.querySelectorAll<HTMLElement>("[data-rail-anchor]"));
+    if (!folderId || !anchors.some((el) => el.dataset.railAnchor === itemAnchor(key))) continue;
+    const origin = grid.getBoundingClientRect();
+    const tiles: RailGridTile[] = [];
+    for (const el of anchors) {
+      const anchor = el.dataset.railAnchor ?? "";
+      if (!anchor.startsWith("item:")) continue;
+      const r = el.getBoundingClientRect();
+      tiles.push({ key: anchor.slice("item:".length), left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height });
+    }
+    return { folderId, grid, area: grid.closest<HTMLElement>("[role=dialog]") ?? grid, tiles };
+  }
+  return null;
+}
+
+/** Where a drop at (`x`, `y`) lands in `open`'s grid, as it is drawn now; null when off it. */
+function planOpenGridDrop(open: OpenGrid, x: number, y: number, key: string): RailDropPlan | null {
+  if (!within(open.area.getBoundingClientRect(), x, y)) return null;
+  const origin = open.grid.getBoundingClientRect();
+  const tiles = open.tiles.map((t) => ({ ...t, left: origin.left + t.left, top: origin.top + t.top }));
+  return planGridDrop(x, y, tiles, open.folderId, key);
+}
+
+function within(rect: DOMRect, x: number, y: number): boolean {
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 /** Positioned by its owner writing `transform` (see `placeGhost`), never by a re-render. */
@@ -1110,14 +1158,16 @@ const RecentDmButton = memo(function RecentDmButton({
   );
 });
 
-/** Server folder: collapsed shows a 2×2 member grid; drags as one unit. */
+/**
+ * Server folder: shows a 2×2 member grid, opens its members as a grid beside
+ * the rail, and drags as one unit.
+ */
 function RailFolder({
   id,
   name,
   items,
-  open,
   active,
-  onToggle,
+  draggingMemberKey,
   onRenameRequest,
   onDissolve,
   draggable,
@@ -1131,9 +1181,9 @@ function RailFolder({
   id: string;
   name: string;
   items: RailItem[];
-  open: boolean;
   active: boolean;
-  onToggle: () => void;
+  /** The member picked up for dragging, if one is. */
+  draggingMemberKey?: string;
   onRenameRequest: () => void;
   onDissolve: () => void;
   children?: React.ReactNode;
@@ -1142,6 +1192,34 @@ function RailFolder({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   useDragPointerDown(triggerRef, draggable, onDragPointerDown);
   const onMenuOpenChange = useContext(RailMenuOpenContext);
+  const [open, setOpen] = useState(false);
+  // Closed by a member chosen or a drag: focus isn't handed back to the folder, whose
+  // tooltip a focus would open beside the page the user went to.
+  const quietClose = useRef(false);
+  const closeQuietly = useCallback(() => {
+    quietClose.current = true;
+    setOpen(false);
+  }, []);
+  const onOpenChange = useCallback((next: boolean) => {
+    if (next) quietClose.current = false;
+    setOpen(next);
+  }, []);
+  // The folder dragged leaves its grid behind.
+  useEffect(() => {
+    if (dragging) closeQuietly();
+  }, [dragging, closeQuietly]);
+  // A member dragged out of the folder ends the grid's job; one reordered within it, or
+  // put back, leaves it open on the new order.
+  const draggedMember = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (draggingMemberKey !== undefined) {
+      draggedMember.current = draggingMemberKey;
+      return;
+    }
+    const key = draggedMember.current;
+    draggedMember.current = undefined;
+    if (key !== undefined && !items.some((item) => item.key === key)) closeQuietly();
+  }, [draggingMemberKey, items, closeQuietly]);
 
   const label = name.trim() || intl.formatMessage({ id: "serverRail.folder", defaultMessage: "Folder" });
 
@@ -1169,81 +1247,85 @@ function RailFolder({
       <Tooltip>
         <TooltipTrigger asChild>
           <ContextMenuTrigger asChild>
-            <button
-              ref={triggerRef}
-              type="button"
-              aria-label={label}
-              aria-expanded={open}
-              onClick={() => {
-                if (shouldSuppressClick?.()) return;
-                onToggle();
-              }}
-              className={cn(
-                "group relative flex items-center justify-center shrink-0 touch-none cursor-pointer",
-                dragging && "cursor-grabbing",
-                reordering && "touch-none",
-              )}
-              {...(draggable ? dragAttrs(folderAnchor(id)) : {})}
-            >
-              <span
+            <PopoverTrigger asChild>
+              <button
+                ref={triggerRef}
+                type="button"
+                aria-label={label}
+                onClick={(e) => {
+                  // The click a drag ends on: not a toggle.
+                  if (shouldSuppressClick?.()) e.preventDefault();
+                }}
                 className={cn(
-                  "absolute -left-2 w-[3px] bg-primary transition-all",
-                  !open && active
-                    ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
-                    : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
+                  "group relative flex items-center justify-center shrink-0 touch-none cursor-pointer",
+                  dragging && "cursor-grabbing",
+                  reordering && "touch-none",
                 )}
-              />
-              <DragSlot dragging={dragging && !open}>
+                {...(draggable ? dragAttrs(folderAnchor(id)) : {})}
+              >
                 <span
                   className={cn(
-                    "relative block size-12 transition-all duration-150",
-                    highlight && "rounded-xl ring-2 ring-primary scale-110",
+                    "absolute -left-2 w-[3px] bg-primary transition-all",
+                    !open && active
+                      ? "h-12 opacity-100 shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
+                      : "h-2 opacity-0 group-hover:opacity-60 group-hover:h-6",
                   )}
-                >
-                  {/* Dimming on an inner wrapper so the badge outside stays full strength. */}
+                />
+                <DragSlot dragging={dragging}>
                   <span
                     className={cn(
-                      "block size-12 transition-all duration-150",
-                      !open && !active && !highlight &&
-                        "opacity-70 saturate-50 group-hover:opacity-100 group-hover:saturate-100",
+                      "relative block size-12 transition-all duration-150",
+                      highlight && "rounded-xl ring-2 ring-primary scale-110",
                     )}
                   >
-                    {open ? (
-                      <span className="flex size-12 items-center justify-center clip-corner-lg bg-secondary/80 text-primary">
-                        <FolderOpen className="size-5" />
-                      </span>
-                    ) : (
-                      <FolderMiniGrid items={items} />
-                    )}
-                  </span>
-                  {anyMention ? (
+                    {/* Dimming on an inner wrapper so the badge outside stays full strength. */}
                     <span
-                      className="absolute -top-1 -right-1 z-10 flex min-w-4 h-4 px-1 items-center justify-center rounded-full bg-primary text-primary-foreground text-3xs font-bold leading-none ring-2 ring-background"
-                      aria-label={intl.formatMessage(RAIL_MESSAGES.mentioned)}
+                      className={cn(
+                        "block size-12 transition-all duration-150",
+                        !open && !active && !highlight &&
+                          "opacity-70 saturate-50 group-hover:opacity-100 group-hover:saturate-100",
+                      )}
                     >
-                      @
+                      {open ? (
+                        <span className="flex size-12 items-center justify-center clip-corner-lg bg-secondary/80 text-primary">
+                          <FolderOpen className="size-5" />
+                        </span>
+                      ) : (
+                        <FolderMiniGrid items={items} />
+                      )}
                     </span>
-                  ) : anyUnread ? (
-                    <span
-                      className="absolute -top-0.5 -right-0.5 z-10 size-3 rounded-full bg-foreground ring-2 ring-background"
-                      aria-label={intl.formatMessage(RAIL_MESSAGES.unread)}
-                    />
-                  ) : null}
-                </span>
-              </DragSlot>
-            </button>
+                    {anyMention ? (
+                      <span
+                        className="absolute -top-1 -right-1 z-10 flex min-w-4 h-4 px-1 items-center justify-center rounded-full bg-primary text-primary-foreground text-3xs font-bold leading-none ring-2 ring-background"
+                        aria-label={intl.formatMessage(RAIL_MESSAGES.mentioned)}
+                      >
+                        @
+                      </span>
+                    ) : anyUnread ? (
+                      <span
+                        className="absolute -top-0.5 -right-0.5 z-10 size-3 rounded-full bg-foreground ring-2 ring-background"
+                        aria-label={intl.formatMessage(RAIL_MESSAGES.unread)}
+                      />
+                    ) : null}
+                  </span>
+                </DragSlot>
+              </button>
+            </PopoverTrigger>
           </ContextMenuTrigger>
         </TooltipTrigger>
-        <RailTooltipContent side="right" className="font-medium">
-          {label}
-          <span className="block text-xs text-muted-foreground">
-            <FormattedMessage
-              id="serverRail.folderCount"
-              defaultMessage="{count, plural, one {# community} other {# communities}}"
-              values={{ count: items.length }}
-            />
-          </span>
-        </RailTooltipContent>
+        {/* The open grid sits where the tooltip would, and names the folder itself. */}
+        {!open && (
+          <RailTooltipContent side="right" className="font-medium">
+            {label}
+            <span className="block text-xs text-muted-foreground">
+              <FormattedMessage
+                id="serverRail.folderCount"
+                defaultMessage="{count, plural, one {# community} other {# communities}}"
+                values={{ count: items.length }}
+              />
+            </span>
+          </RailTooltipContent>
+        )}
       </Tooltip>
       <ContextMenuContent sheetIdentity={{ lead: <MenuSheetTile><Folder /></MenuSheetTile>, title: label }}>
         <ContextMenuItem onSelect={onRenameRequest}>
@@ -1258,26 +1340,37 @@ function RailFolder({
     </ContextMenu>
   );
 
-  if (!open) {
-    return (
-      <>
-        {probes}
-        {header}
-      </>
-    );
-  }
-
   return (
-    <div
-      className={cn(
-        "flex flex-col items-center gap-3 shrink-0 clip-panel [--pad:0.375rem] bg-secondary/40 p-1.5 transition-colors",
-        // Frozen slot geometry must not change mid-gesture.
-        dragging && "opacity-40",
-      )}
-    >
+    <Popover open={open} onOpenChange={onOpenChange}>
+      {probes}
       {header}
-      {children}
-    </div>
+      <PopoverContent
+        side="right"
+        align="start"
+        collisionPadding={8}
+        aria-label={label}
+        onCloseAutoFocus={(e) => {
+          if (!quietClose.current) return;
+          quietClose.current = false;
+          e.preventDefault();
+        }}
+        className="w-auto overflow-y-auto space-y-3 text-sm"
+      >
+        <p className="font-medium">{label}</p>
+        <div
+          data-rail-grid={id}
+          className="grid grid-cols-3 gap-3"
+          // A member chosen: its link navigates, and the grid has done its job. The click
+          // a drag ends on chose nothing.
+          onClick={(e) => {
+            if (shouldSuppressClick?.()) return;
+            if ((e.target as Element).closest("a, button")) closeQuietly();
+          }}
+        >
+          {children}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -1477,19 +1570,6 @@ function ServerRailInner({
     return out;
   }, [layout, liveByKey]);
 
-  const openFolders = useMemo(() => new Set(config.railOpenFolders), [config.railOpenFolders]);
-  const toggleFolder = useCallback(
-    (id: string) => {
-      updateConfig((current) => {
-        const open = new Set(current.railOpenFolders);
-        if (open.has(id)) open.delete(id);
-        else open.add(id);
-        return { ...current, railOpenFolders: [...open] };
-      });
-    },
-    [updateConfig],
-  );
-
   const isItemActive = useCallback(
     (item: RailItem): boolean => {
       if (item.kind === "server" && onServerSelect) return selectedServer === item.url;
@@ -1550,21 +1630,33 @@ function ServerRailInner({
     [placeGhost],
   );
 
+  /** The open grid a member was picked up from: over it, the drop reorders the folder. */
+  const gridRef = useRef<OpenGrid | null>(null);
+
+  /** Where a drop at (`x`, `y`) lands: in the open grid a member was picked up from, or on the rail. */
+  const planAt = useCallback((source: RailDragSource, x: number, y: number): RailDropPlan | null => {
+    const grid = gridRef.current;
+    const inGrid = grid && source.kind === "item" ? planOpenGridDrop(grid, x, y, source.key) : null;
+    if (inGrid) return inGrid;
+    const nav = navRef.current;
+    const contentY = y - navTopRef.current + (nav?.scrollTop ?? 0);
+    return planDrop(contentY, slotsRef.current, source);
+  }, []);
+
   const aim = useCallback(
     (source: RailDragSource, x: number, y: number) => {
       pointerRef.current = { x, y };
       placeGhost();
-      const nav = navRef.current;
-      const contentY = y - navTopRef.current + (nav?.scrollTop ?? 0);
-      const plan = planDrop(contentY, slotsRef.current, source);
+      const plan = planAt(source, x, y);
       if (sameDropPlan(plan, dropPlanRef.current)) return;
       dropPlanRef.current = plan;
       setDropPlan(plan);
     },
-    [placeGhost],
+    [placeGhost, planAt],
   );
 
   const endDrag = () => {
+    gridRef.current = null;
     dropPlanRef.current = null;
     setDropPlan(null);
   };
@@ -1588,12 +1680,15 @@ function ServerRailInner({
         });
         slotsRef.current = slots;
       }
+      gridRef.current = source.kind === "item" ? measureOpenGrid(source.key) : null;
       dropPlanRef.current = null;
       aim(source, x, y);
     },
     onAim: aim,
     onDrop: (source) => {
-      const plan = dropPlanRef.current;
+      // Over a grid, planned again where it is drawn now: the last aim may have read it
+      // before it followed a scroll of the rail.
+      const plan = gridRef.current ? planAt(source, pointerRef.current.x, pointerRef.current.y) : dropPlanRef.current;
       const ghostRect = ghostRef.current?.getBoundingClientRect();
       endDrag();
       if (!plan) return;
@@ -1845,9 +1940,12 @@ function ServerRailInner({
               id={node.id}
               name={node.name}
               items={node.items}
-              open={openFolders.has(node.id)}
               active={node.items.some(isItemActive)}
-              onToggle={() => toggleFolder(node.id)}
+              draggingMemberKey={
+                dragSource?.kind === "item" && node.items.some((item) => item.key === dragSource.key)
+                  ? dragSource.key
+                  : undefined
+              }
               onRenameRequest={() => requestRename(node.id)}
               onDissolve={() => persistLayout(dissolveFolder(layoutRef.current, node.id))}
               draggable={draggable}
@@ -1992,13 +2090,28 @@ function ServerRailInner({
         </ChromeDialogContent>
       </Dialog>
 
-      {dragSource && (draggedItem || draggedFolder) && (
-        <DragGhost
-          ref={attachGhost}
-          item={draggedItem ?? undefined}
-          folderItems={draggedFolder?.items}
-        />
-      )}
+      {/* On the body: a phone's rail is inside the drill-down's transformed underlay, a
+          stacking context of its own, where it would pass under a folder's open grid. */}
+      {dragSource && (draggedItem || draggedFolder) &&
+        createPortal(
+          <DragGhost
+            ref={attachGhost}
+            item={draggedItem ?? undefined}
+            folderItems={draggedFolder?.items}
+          />,
+          document.body,
+        )}
+      {/* Where a drop in a folder's open grid lands: over the ghost, which is where it points. */}
+      {dropPlan?.gridMarker &&
+        createPortal(
+          <div
+            aria-hidden
+            data-rail-grid-marker
+            className="pointer-events-none fixed z-[301] w-[3px] -translate-x-1/2 rounded-full bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.7)]"
+            style={{ left: dropPlan.gridMarker.x, top: dropPlan.gridMarker.top, height: dropPlan.gridMarker.height }}
+          />,
+          document.body,
+        )}
 
       {/* Chromium doesn't re-evaluate cursor while a button is held and the pointer
           is still, but a NEW element under the pointer forces it. Must NOT be
