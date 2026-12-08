@@ -23,6 +23,7 @@ import { useMutedPubkeys } from "@/hooks/useMuteList";
 import { customEmojiReactionTags } from "@/hooks/useReactions";
 import { useResumeEpoch } from "@/hooks/useResumeEpoch";
 import { effectiveDmRelays } from "@/contexts/AppContext";
+import { BoundedMap } from "@/lib/boundedMap";
 import { normalizeRelayUrl } from "@/lib/platform";
 import { isRelayUnreachable } from "@/lib/relayHealth";
 import { nativeDmCoverage } from "@/lib/nativeNotifications";
@@ -169,7 +170,49 @@ interface SyncOpts {
 
 const lastSyncAt = new Map<string, number>();
 const lastSyncDeclined = new Map<string, boolean>();
-const inflightSync = new Map<string, { pass: Promise<boolean>; full: boolean; firstPage: Promise<void> }>();
+
+/**
+ * The relays one inbox pass reads: those it began with, and any a caller joining it names
+ * while it still starts reads. The published 10050 lands after the config's relays, and a
+ * relay it adds is where senders deliver, so it must not wait for the pass to end.
+ */
+export class InboxPassRelays {
+  /** Every relay a caller of this pass named: what its cursor update keeps. */
+  readonly named: Set<string>;
+  private start?: (relays: string[]) => void;
+  private queued: string[] = [];
+  private closed = false;
+
+  constructor(relays: readonly string[]) {
+    this.named = new Set(relays);
+  }
+
+  /** Reads those of `relays` not yet in the pass; false when one can't be, as it has stopped starting reads. */
+  cover(relays: readonly string[]): boolean {
+    const added = relays.filter((relay) => !this.named.has(relay));
+    if (added.length === 0) return true;
+    if (this.closed) return false;
+    for (const relay of added) this.named.add(relay);
+    if (this.start) this.start(added);
+    else this.queued.push(...added);
+    return true;
+  }
+
+  /** From now on `start` reads each relay added; returns those added before. */
+  open(start: (relays: string[]) => void): string[] {
+    this.start = start;
+    const queued = this.queued;
+    this.queued = [];
+    return queued;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.start = undefined;
+  }
+}
+
+const inflightSync = new Map<string, { pass: Promise<boolean>; full: boolean; firstPage: Promise<void>; relays: InboxPassRelays }>();
 
 /**
  * Settles once the running inbox pass has stored its first page with anything new in it, or
@@ -194,6 +237,7 @@ export function clearDm17SessionState(): void {
   seenWrapIds.clear();
   seenWrapsLoaded.clear();
   walkedWrapIds.clear();
+  heldHistoryPages.clear();
   for (const timer of historyPauses.values()) clearTimeout(timer);
   historyPauses.clear();
   historyCtxs.clear();
@@ -310,8 +354,8 @@ async function openAndStore(
     remember?: boolean;
     /** Once aborted nothing is written, and the call reports false. */
     signal?: AbortSignal;
-    /** Receives how many wraps opened, peer signals and foreign kinds included. */
-    stats?: { opened: number };
+    /** Receives how many wraps opened, peer signals and foreign kinds included, and why the rest didn't. */
+    stats?: { opened: number; rejected?: Map<string, number> };
   },
 ): Promise<boolean> {
   const remember = opts?.remember ?? true;
@@ -332,6 +376,11 @@ async function openAndStore(
   const opened: OpenedDm[] = [];
   const peerSignals: OpenedDm[] = [];
   const openedWrapIds: string[] = [];
+  const tally = opts?.stats?.rejected;
+  const openOpts = {
+    ...(remember ? {} : { cache: false }),
+    ...(tally ? { rejected: (why: string) => tally.set(why, (tally.get(why) ?? 0) + 1) } : {}),
+  };
 
   // Bounded waves: each wrap costs two synchronous NIP-44 opens, so one big batch blocks
   // the main thread; setTimeout(0) between waves yields.
@@ -339,7 +388,7 @@ async function openAndStore(
     await Promise.all(
       wraps.slice(i, i + DECRYPT_WAVE).map(async (wrap) => {
         const arrivedAt = takeLiveWrapArrival(wrap.id);
-        const unwrapped = await openDmWrap(wrap, ctx.signer as Dm17Signer, ctx.self, remember ? undefined : { cache: false });
+        const unwrapped = await openDmWrap(wrap, ctx.signer as Dm17Signer, ctx.self, openOpts);
         if (remember) seen.add(wrap.id);
         if (!unwrapped) return;
         const dm = withArrival(unwrapped, arrivedAt, ctx.self);
@@ -431,9 +480,12 @@ export async function syncDm17Inbox(ctx: SyncCtx, opts?: SyncOpts): Promise<bool
   // a half-filled store.
   const inflight = inflightSync.get(ctx.self);
   if (inflight) {
+    // A relay that joined the DM set since the pass began is read in it now.
+    const covered = inflight.relays.cover(ctx.relays);
     const result = await inflight.pass;
-    // A full recovery must not hide behind an in-flight narrow poll.
-    if (opts?.full && !inflight.full) {
+    // A full recovery must not hide behind an in-flight narrow poll, nor a relay behind a
+    // pass that had stopped taking them.
+    if ((opts?.full && !inflight.full) || !covered) {
       // Await continuations may resume in either order; clear only the pass we awaited.
       if (inflightSync.get(ctx.self) === inflight) inflightSync.delete(ctx.self);
       return syncDm17Inbox(ctx, { ...opts, force: true });
@@ -451,15 +503,19 @@ export async function syncDm17Inbox(ctx: SyncCtx, opts?: SyncOpts): Promise<bool
 
   let pageStored!: () => void;
   const firstPage = new Promise<void>((resolve) => (pageStored = resolve));
+  const relays = new InboxPassRelays(ctx.relays);
   const pass = runInboxSync(ctx, {
     ...opts,
     onPageStored: () => {
       pageStored();
       opts?.onPageStored?.();
     },
-  }, now);
-  void pass.finally(() => pageStored()).catch(() => undefined);
-  inflightSync.set(ctx.self, { pass, full: opts?.full ?? false, firstPage });
+  }, now, relays);
+  void pass.finally(() => {
+    relays.close();
+    pageStored();
+  }).catch(() => undefined);
+  inflightSync.set(ctx.self, { pass, full: opts?.full ?? false, firstPage, relays });
   try {
     return await pass;
   } finally {
@@ -524,13 +580,26 @@ const CAPPED_PAGE_FLOOR = 100;
 /** Pages a scan follows one relay's burst down before leaving it to the next scan. */
 const FORWARD_MAX_PAGES = 10;
 
-/** One relay's answer: by idleness through `queryStrict` where the handle has it, else whole by `signal`. */
-export function queryDmRelay(nostr: Pick<NostrPool, "relay">, url: string, filters: NostrFilter[], signal: AbortSignal, idleMs?: number): Promise<NostrEvent[]> {
+/**
+ * One relay's answer: by idleness through `queryStrict` where the handle has it, else whole by
+ * `signal`. `onEvent` hears each event as it arrives, where the handle can tell.
+ */
+export function queryDmRelay(
+  nostr: Pick<NostrPool, "relay">,
+  url: string,
+  filters: NostrFilter[],
+  signal: AbortSignal,
+  idleMs?: number,
+  onEvent?: (event: NostrEvent) => void,
+): Promise<NostrEvent[]> {
   const handle = nostr.relay(url) as ReturnType<NostrPool["relay"]> & {
-    queryStrict?: (filters: NostrFilter[], opts: { signal: AbortSignal; idleMs?: number; firstMs?: number }) => Promise<NostrEvent[]>;
+    queryStrict?: (
+      filters: NostrFilter[],
+      opts: { signal: AbortSignal; idleMs?: number; firstMs?: number; onEvent?: (event: NostrEvent) => void },
+    ) => Promise<NostrEvent[]>;
   };
   return idleMs !== undefined && handle.queryStrict
-    ? handle.queryStrict(filters, { signal, idleMs, firstMs: Math.max(idleMs, INBOX_FIRST_MS) })
+    ? handle.queryStrict(filters, { signal, idleMs, firstMs: Math.max(idleMs, INBOX_FIRST_MS), ...(onEvent ? { onEvent } : {}) })
     : handle.query(filters, { signal });
 }
 
@@ -614,25 +683,14 @@ async function runInboxSync(
   ctx: SyncCtx,
   opts: SyncOpts | undefined,
   now: number,
+  relays: InboxPassRelays,
 ): Promise<boolean> {
   try {
     const [cursor, , covered] = await Promise.all([readDm17Cursor(ctx.self), loadSeenWraps(ctx.self), nativeDmCoverage()]);
     // Full-window cadence is PER RELAY, so a failed relay never inherits another's progress.
     const lastFullOf = (relay: string) =>
       Math.max(lastFullScanAt.get(`${ctx.self}\u0000${relay}`) ?? 0, cursor?.relayFullScanAt?.[relay] ?? 0);
-    // Android: a relay the service has held live since our last full read of it
-    // is not asked at all — everything published there since is already stored
-    // (or in the drain).
-    const scan = ctx.relays.filter((relay) =>
-      cursor?.relayNewest?.[relay] === undefined || !serviceCovered(covered, relay, lastFullOf(relay)));
-    if (scan.length === 0) return true;
-    // A relay the service covers only since AFTER our last full read gets one
-    // full read now to close that gap, and is skipped from then on.
-    const fullRelays = new Set(
-      scan.filter((relay) =>
-        cursor?.relayNewest?.[relay] === undefined || opts?.full || covered.has(normalizeRelayUrl(relay) ?? relay)
-          || now - lastFullOf(relay) >= FULL_SCAN_INTERVAL_MS),
-    );
+    const fullRelays = new Set<string>();
     const filterFor = (relay: string) => dm17InboxFilter(ctx.self, cursor, relay, fullRelays.has(relay));
     const seen = seenSetFor(ctx.self);
     // Each relay's new wraps are opened and stored as that relay answers: a message shouldn't
@@ -649,14 +707,15 @@ async function runInboxSync(
         if (ok) opts?.onPageStored?.();
       });
     };
-    const signal = AbortSignal.timeout(INBOX_SCAN_CAP_MS);
     // A since-bounded page that came back full is the top of a burst, not all of it.
     const unfinished = new Set<string>();
     const result: Dm17RelayQueryResult = { pages: [], failed: [] };
-    await Promise.all(scan.map(async (url) => {
+    const scan: string[] = [];
+    const reads: Promise<void>[] = [];
+    const readRelay = async (url: string) => {
       // Asked alongside the page, which it decides the next ask for: whether a long page was cut.
       const maxLimit = filterFor(url).since !== undefined ? relayMaxLimit(url) : undefined;
-      const first = await queryWrapsPerRelay(ctx.nostr, [url], filterFor, signal, INBOX_IDLE_MS);
+      const first = await queryWrapsPerRelay(ctx.nostr, [url], filterFor, AbortSignal.timeout(INBOX_SCAN_CAP_MS), INBOX_IDLE_MS);
       const page = first.pages[0];
       if (!page) {
         result.failed.push(url);
@@ -673,13 +732,44 @@ async function runInboxSync(
       }
       result.pages.push({ url, events });
       storeNow(events);
-    }));
+    };
+    const read = (urls: readonly string[]) => {
+      for (const url of urls) {
+        // Android: a relay the service has held live since our last full read of it
+        // is not asked at all — everything published there since is already stored
+        // (or in the drain).
+        if (cursor?.relayNewest?.[url] !== undefined && serviceCovered(covered, url, lastFullOf(url))) continue;
+        // A relay the service covers only since AFTER our last full read gets one
+        // full read now to close that gap, and is skipped from then on.
+        if (
+          cursor?.relayNewest?.[url] === undefined || opts?.full || covered.has(normalizeRelayUrl(url) ?? url)
+          || now - lastFullOf(url) >= FULL_SCAN_INTERVAL_MS
+        ) fullRelays.add(url);
+        scan.push(url);
+        reads.push(readRelay(url));
+      }
+    };
+    read(ctx.relays);
+    const readLate = (urls: readonly string[]) => {
+      logSync("dm", `inbox scan: reading ${urls.join(", ")} in the pass under way`);
+      read(urls);
+    };
+    const queued = relays.open(readLate);
+    if (queued.length > 0) readLate(queued);
+    // Until every read has ended, including those of relays added meanwhile.
+    for (let done = 0; done < reads.length;) {
+      const upTo = reads.length;
+      await Promise.all(reads.slice(done, upTo));
+      done = upTo;
+    }
+    relays.close();
+    if (scan.length === 0) return true;
     if (result.pages.length === 0) {
       logSync("dm", `inbox scan failed on all ${scan.length} relay(s)`);
       return false;
     }
     if (result.failed.length > 0) {
-      logSync("dm", `inbox scan reached ${result.pages.length}/${scan.length} relay(s); ${result.failed.length} remain retryable`);
+      logSync("dm", `inbox scan reached ${result.pages.length}/${scan.length} relay(s); ${result.failed.length} remain retryable (${result.failed.join(", ")})`);
     }
 
     const wraps = mergeRelayPages(result.pages);
@@ -689,14 +779,23 @@ async function runInboxSync(
     // Only successful, consumed pages advance their watermark; failed relays stay full-scan
     // candidates.
     const nowSecs = Math.floor(now / 1000);
+    // Kept: every relay a caller of this pass named, not just the set it began with.
+    const pruneRelaysTo = [...relays.named];
     // A relay whose burst wasn't read to its floor keeps its watermark, so the next scan retries it.
     const finished = result.pages.filter((page) => !unfinished.has(page.url));
     const relayNewest = relayScanWatermarks(finished, nowSecs);
     const relayFullScanAt: Record<string, number> = {};
+    // A relay's first read is the newest page of its history, now opened: the history walk
+    // starts below it rather than page through it again.
+    const relayOldest: Record<string, number> = {};
     for (const page of finished) {
       if (fullRelays.has(page.url)) {
         lastFullScanAt.set(`${ctx.self}\u0000${page.url}`, now);
         relayFullScanAt[page.url] = now;
+      }
+      const pageWraps = page.events.filter((event) => event.kind === KIND_DM_WRAP);
+      if (filterFor(page.url).since === undefined && pageWraps.length > 0) {
+        relayOldest[page.url] = Math.min(...pageWraps.map((event) => event.created_at)) - 1;
       }
     }
     if (wraps.length > 0) {
@@ -706,12 +805,13 @@ async function runInboxSync(
         newest,
         relayNewest,
         relayFullScanAt,
+        relayOldest,
         // First full scan seeds the backfill floor; a short page means nothing deeper.
         ...(cursor ? {} : {
           oldest,
           exhausted: result.failed.length === 0 && result.pages.every((page) => page.events.length < INBOX_PAGE),
         }),
-      }, { pruneRelaysTo: ctx.relays });
+      }, { pruneRelaysTo });
     } else {
       await updateDm17Cursor(ctx.self, {
         relayNewest,
@@ -721,13 +821,84 @@ async function runInboxSync(
           oldest: nowSecs,
           exhausted: result.failed.length === 0,
         }),
-      }, { pruneRelaysTo: ctx.relays });
+      }, { pruneRelaysTo });
     }
     return true;
   } catch {
     // Best-effort; local-first reads already rendered.
     return false;
   }
+}
+
+/**
+ * How long an older page waits on a relay that has sent nothing of it (from the ask, or
+ * from its last event). A page of INBOX_PAGE may queue behind bulk reads, so not a fixed
+ * total; and with another relay's page in, {@link OLDER_PAGE_GRACE_MS} instead: someone is
+ * waiting on it, and a relay that answers late or never held it minutes.
+ */
+const OLDER_PAGE_QUIET_MS = 30_000;
+const OLDER_PAGE_GRACE_MS = 8_000;
+
+export interface OlderPageWait {
+  quietMs: number;
+  graceMs: number;
+}
+
+/**
+ * Each relay's page by idleness, failing a relay that goes quiet (see OLDER_PAGE_QUIET_MS).
+ * Its read is left on the wire rather than closed: the same page asked again takes it.
+ */
+async function queryOlderPage(
+  nostr: Pick<NostrPool, "relay">,
+  relays: string[],
+  filter: NostrFilter,
+  { quietMs, graceMs }: OlderPageWait,
+): Promise<Dm17RelayQueryResult> {
+  let answeredAt: number | undefined;
+  const checks = new Set<() => void>();
+  const settled = await Promise.allSettled(relays.map(async (url): Promise<Dm17RelayPage> => {
+    const quiet = new AbortController();
+    let heard = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      clearTimeout(timer);
+      const due = Math.min(
+        heard + quietMs,
+        answeredAt === undefined ? Infinity : Math.max(heard, answeredAt) + graceMs,
+      );
+      const wait = due - Date.now();
+      if (wait <= 0) quiet.abort(new DOMException(`nothing from ${url}`, "TimeoutError"));
+      else timer = setTimeout(check, wait);
+    };
+    checks.add(check);
+    check();
+    try {
+      const events = await queryDmRelay(
+        nostr,
+        url,
+        [filter],
+        AbortSignal.any([quiet.signal, AbortSignal.timeout(INBOX_SCAN_CAP_MS)]),
+        INBOX_IDLE_MS,
+        () => {
+          heard = Date.now();
+        },
+      );
+      checks.delete(check);
+      answeredAt ??= Date.now();
+      for (const other of checks) other();
+      return { url, events };
+    } finally {
+      clearTimeout(timer);
+      checks.delete(check);
+    }
+  }));
+  const pages: Dm17RelayPage[] = [];
+  const failed: string[] = [];
+  for (const [i, outcome] of settled.entries()) {
+    if (outcome.status === "fulfilled") pages.push(outcome.value);
+    else failed.push(relays[i]);
+  }
+  return { pages, failed };
 }
 
 /**
@@ -739,17 +910,16 @@ export async function pageOlderDmWraps(
   ctx: SyncCtx,
   until: number,
   interactive: boolean,
+  wait: OlderPageWait = { quietMs: OLDER_PAGE_QUIET_MS, graceMs: OLDER_PAGE_GRACE_MS },
 ): Promise<{ oldest?: number; exhausted: boolean; scanned: number }> {
-  // Waited out by idleness, as a page of INBOX_PAGE may queue behind bulk reads. A relay
-  // that won't connect would then hold it INBOX_FIRST_MS: one in its cooldown counts as
-  // failed instead, its range still retryable.
+  // A relay that won't connect would hold the page OLDER_PAGE_QUIET_MS: one in its cooldown
+  // counts as failed instead, its range still retryable.
   const down = ctx.relays.filter((relay) => isRelayUnreachable(relay));
-  const result = await queryWrapsPerRelay(
+  const result = await queryOlderPage(
     ctx.nostr,
     ctx.relays.filter((relay) => !down.includes(relay)),
     { kinds: [KIND_DM_WRAP], "#p": [ctx.self], until, limit: INBOX_PAGE },
-    AbortSignal.timeout(INBOX_SCAN_CAP_MS),
-    INBOX_IDLE_MS,
+    wait,
   );
   result.failed.push(...down);
   // No successful relay: throw so callers keep `hasMore` open and retry the range.
@@ -778,14 +948,118 @@ export async function pageOlderDmWraps(
 
 /** Pages one history round reads per relay; the topic re-queues itself until every relay is walked. */
 const HISTORY_PAGES_PER_RELAY = 2;
+/**
+ * How long a round waits on one relay's page before going on without it. The page isn't
+ * given up on: it stays on the wire, held, and the relay's next round takes its answer
+ * rather than asking again. Waited out, a relay that answers minutes late or never held
+ * the round, the other relays' walks and the background lane with it.
+ */
+const HISTORY_PAGE_WAIT_MS = 30_000;
 /** Wraps the history walk opened, so another relay's copy isn't opened again. */
 const walkedWrapIds = new Set<string>();
 const WALKED_WRAP_CAP = 20_000;
 /** A remote signer's page: each wrap is two decrypt requests to the bunker or extension. */
 const REMOTE_HISTORY_PAGE = 50;
-/** Pause between a remote signer's rounds, so the walk never monopolizes the signer. */
+/** Pause between rounds for a signer {@link historyPausesFor} names, so the walk never monopolizes it. */
 const REMOTE_HISTORY_PAUSE_MS = 30_000;
+
+/**
+ * Whether the walk pauses between rounds for this login's signer: one each decrypt reaches
+ * over a relay (a bunker) or an app switch (a NIP-55 signer). An extension answers in the
+ * browser, and the topic's minimum interval leaves it room between rounds.
+ */
+export function historyPausesFor(method: string | undefined): boolean {
+  return signerNeedsApproval(method) && method !== "extension";
+}
 const historyPauses = new Map<string, ReturnType<typeof setTimeout>>();
+
+interface HeldHistoryPage {
+  /** What it asks for: a round asking anything else asks anew. */
+  asks: string;
+  read: Promise<NostrEvent[]>;
+  settled: boolean;
+  /** Its `limit`: the most wraps it can hold. */
+  limit: number;
+}
+
+/**
+ * Per account and relay, the page a round stopped waiting on (HISTORY_PAGE_WAIT_MS). One
+ * dropped costs little: a round asking the same page while it's still out joins it
+ * (`NostrBatcher`), and only one that landed meanwhile is asked again.
+ */
+const heldHistoryPages = new BoundedMap<string, HeldHistoryPage>({
+  name: "dm17HeldHistoryPages",
+  max: 32,
+  // In wraps, ~1.5 KB each: a few pages of INBOX_PAGE.
+  maxSize: 4 * INBOX_PAGE,
+  sizeOf: (held) => held.limit,
+  maxAgeMs: 10 * 60_000,
+});
+
+/**
+ * One relay's history page: one held for it that has landed, else asked for and waited on
+ * at most HISTORY_PAGE_WAIT_MS (or until `signal`), then held. `{ held }` while it is out:
+ * the round goes on without it, and `held` settles when it lands.
+ */
+async function takeHistoryPage(
+  ctx: SyncCtx,
+  relay: string,
+  filter: NostrFilter,
+  signal: AbortSignal,
+  waitMs: number,
+): Promise<NostrEvent[] | { held: Promise<unknown> }> {
+  const key = `${ctx.self}\u0000${relay}`;
+  const asks = JSON.stringify(filter);
+  let page = heldHistoryPages.get(key);
+  if (page?.asks !== asks) page = undefined;
+  if (page && !page.settled) return { held: page.read };
+  heldHistoryPages.delete(key);
+  if (!page) {
+    // By idleness: a page of INBOX_PAGE may wait in its connection's queue behind bulk reads.
+    // Not bound to the round's signal, so a page out when a round ends is still taken.
+    const read = queryDmRelay(ctx.nostr, relay, [filter], AbortSignal.timeout(INBOX_SCAN_CAP_MS), INBOX_IDLE_MS);
+    const held: HeldHistoryPage = { asks, read, settled: false, limit: filter.limit ?? INBOX_PAGE };
+    const settle = () => {
+      held.settled = true;
+    };
+    read.then(settle, settle);
+    page = held;
+  }
+  const out = page;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const waited = new Promise<"wait">((resolve) => {
+    if (signal.aborted) {
+      resolve("wait");
+      return;
+    }
+    timer = setTimeout(() => resolve("wait"), waitMs);
+    onAbort = () => resolve("wait");
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const answer = await Promise.race([out.read, waited]);
+    if (answer !== "wait") return answer;
+    if (!out.settled) {
+      heldHistoryPages.set(key, out);
+      return { held: out.read };
+    }
+    return await out.read;
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * How far a relay's walk got, for the trace: a UTC minute, or the seconds themselves past
+ * what a Date holds, since a wrap is dated by whoever signed it.
+ */
+function traceUntil(until: number): string {
+  if (until <= 0) return "done";
+  const at = new Date(until * 1000);
+  return Number.isNaN(at.getTime()) ? String(until) : at.toISOString().slice(0, 16).replace("T", " ");
+}
 
 export interface Dm17HistoryOutcome {
   /** Some relay still has history below its `relayOldest`. */
@@ -796,16 +1070,25 @@ export interface Dm17HistoryOutcome {
   failed: boolean;
   /** More fetched wraps failed to open than opened: not worth an immediate requeue. */
   mostlyUnopened: boolean;
+  /** The signer was asked to open something: a remote signer rests before the next round. */
+  signerUsed: boolean;
+  /** Settles when a page the round went on without lands: the next round takes it. */
+  waiting?: Promise<void>;
 }
 
 /**
  * One round of the background history walk: each relay's `#p` stream is paged
  * down from its own `relayOldest` until a page comes back EMPTY. Not until a
  * short one: relays cap `limit` on their own, so a short page proves nothing.
- * Relays go one after another so a wrap every relay holds is opened once.
+ * Relays are read side by side, so a slow one holds back only itself; their pages
+ * open one at a time, and a wrap two relays hold opens once.
  */
-export async function walkDm17History(ctx: SyncCtx, signal: AbortSignal): Promise<Dm17HistoryOutcome> {
-  const idle: Dm17HistoryOutcome = { more: false, progressed: false, failed: false, mostlyUnopened: false };
+export async function walkDm17History(
+  ctx: SyncCtx,
+  signal: AbortSignal,
+  pageWaitMs = HISTORY_PAGE_WAIT_MS,
+): Promise<Dm17HistoryOutcome> {
+  const idle: Dm17HistoryOutcome = { more: false, progressed: false, failed: false, mostlyUnopened: false, signerUsed: false };
   if (!ctx.signer.nip44 || ctx.relays.length === 0) return idle;
   // Background work never prompts.
   if (signerNeedsApproval(ctx.method) && getDecryptConsent() !== "allowed") return idle;
@@ -814,67 +1097,126 @@ export async function walkDm17History(ctx: SyncCtx, signal: AbortSignal): Promis
   const pending = ctx.relays.filter((relay) => !cursor?.relayExhaustedAt?.[relay] && !isRelayUnreachable(relay));
   if (pending.length === 0) return idle;
 
-  const relayOldest: Record<string, number> = {};
-  const relayExhaustedAt: Record<string, number> = {};
   let progressed = false;
   let failed = false;
   let declined = false;
   let opened = 0;
   let unopened = 0;
+  const waiting: Promise<unknown>[] = [];
+  // For the sync trace: relays the round went on without, what was read, why counted wraps
+  // didn't open, and how far each relay's walk got (0: to its end).
+  const stalled: string[] = [];
+  const rejected = new Map<string, number>();
+  let pagesRead = 0;
+  let wrapsRead = 0;
+  let wrapsNew = 0;
+  const reached: Record<string, number> = {};
+  const fail = (relay: string, why: unknown) => {
+    failed = true;
+    stalled.push(`${relay} failed (${why instanceof Error ? why.message : String(why)})`);
+  };
   // A remote signer answers each decrypt over a relay round trip: small pages.
   const limit = signerNeedsApproval(ctx.method) ? REMOTE_HISTORY_PAGE : INBOX_PAGE;
+  // Wraps a page is opening now, so another relay's copy isn't opened beside it.
+  const claimed = new Set<string>();
+  // One page opens at a time: the signer, or the main thread, is shared by every relay's walk.
+  let opening: Promise<unknown> = Promise.resolve();
+  // Each page's progress is kept as it is stored, so a round a slow relay holds loses
+  // nothing. The cursor only covers pages already stored, so an abort keeps it; a halted
+  // scheduler means logout's purge has begun.
+  const keep = async (patch: Partial<Dm17Cursor>) => {
+    if (!syncHalted()) await updateDm17Cursor(ctx.self, patch);
+  };
   const walkRelay = async (relay: string) => {
     let until = cursor?.relayOldest?.[relay];
-    for (let n = 0; n < HISTORY_PAGES_PER_RELAY && !signal.aborted; n++) {
+    for (let n = 0; n < HISTORY_PAGES_PER_RELAY && !signal.aborted && !declined; n++) {
       const filter: NostrFilter = { kinds: [KIND_DM_WRAP], "#p": [ctx.self], limit };
       if (until !== undefined) filter.until = until;
-      let page: NostrEvent[];
+      let page: NostrEvent[] | { held: Promise<unknown> };
       try {
-        // By idleness: a page of INBOX_PAGE may wait in its connection's queue behind bulk reads.
-        page = await queryDmRelay(ctx.nostr, relay, [filter], AbortSignal.any([signal, AbortSignal.timeout(INBOX_SCAN_CAP_MS)]), INBOX_IDLE_MS);
-      } catch {
-        failed = true;
+        page = await takeHistoryPage(ctx, relay, filter, signal, pageWaitMs);
+      } catch (error) {
+        fail(relay, error);
+        return;
+      }
+      if ("held" in page) {
+        waiting.push(page.held);
+        stalled.push(`${relay} still out`);
         return;
       }
       if (signal.aborted) return;
       if (page.length === 0) {
-        relayExhaustedAt[relay] = Date.now();
+        pagesRead++;
         progressed = true;
+        reached[relay] = 0;
+        await keep({ relayExhaustedAt: { [relay]: Date.now() } });
         return;
       }
+      // A relay that ignores `until` would hand the same page back every round.
+      const asked = until;
+      if (asked !== undefined && page.some((wrap) => wrap.created_at > asked)) {
+        fail(relay, `answered past until ${asked}`);
+        return;
+      }
+      const next = Math.min(...page.map((wrap) => wrap.created_at)) - 1;
       const seen = seenSetFor(ctx.self);
-      const fresh = page.filter((wrap) => !seen.has(wrap.id) && !walkedWrapIds.has(wrap.id));
+      const fresh = page.filter((wrap) => !seen.has(wrap.id) && !walkedWrapIds.has(wrap.id) && !claimed.has(wrap.id));
+      for (const wrap of fresh) claimed.add(wrap.id);
+      pagesRead++;
+      wrapsRead += page.length;
+      wrapsNew += fresh.length;
       // Kept out of the persisted memo, whose eviction would otherwise push out the
       // recent wraps the forward scans rely on it for.
-      const stats = { opened: 0 };
-      const stored = await openAndStore(ctx, fresh, false, { remember: false, signal, stats });
+      const stats = { opened: 0, rejected: new Map<string, number>() };
+      const turn = opening.then(() =>
+        declined || signal.aborted ? false : openAndStore(ctx, fresh, false, { remember: false, signal, stats }));
+      opening = turn.catch(() => undefined);
+      let stored = false;
+      try {
+        stored = await turn;
+      } finally {
+        if (stored) {
+          if (walkedWrapIds.size + fresh.length > WALKED_WRAP_CAP) walkedWrapIds.clear();
+          for (const wrap of fresh) walkedWrapIds.add(wrap.id);
+        }
+        for (const wrap of fresh) claimed.delete(wrap.id);
+      }
       if (signal.aborted) return;
       if (!stored) {
         declined = true;
         return;
       }
-      if (walkedWrapIds.size + fresh.length > WALKED_WRAP_CAP) walkedWrapIds.clear();
-      for (const wrap of fresh) walkedWrapIds.add(wrap.id);
       progressed = true;
       // Wrap signatures are never checked, so a relay can mint pages of junk forever.
       unopened += fresh.length - stats.opened;
       opened += stats.opened;
-      until = Math.min(...page.map((wrap) => wrap.created_at)) - 1;
+      for (const [why, n] of stats.rejected) rejected.set(why, (rejected.get(why) ?? 0) + n);
+      until = next;
       if (until <= 0) {
-        relayExhaustedAt[relay] = Date.now();
+        reached[relay] = 0;
+        await keep({ relayExhaustedAt: { [relay]: Date.now() } });
         return;
       }
-      relayOldest[relay] = until;
+      reached[relay] = until;
+      await keep({ relayOldest: { [relay]: until } });
     }
   };
-  for (const relay of pending) {
-    await walkRelay(relay);
-    if (declined || signal.aborted) break;
-  }
-  // The cursor only covers pages already stored, so an ordinary abort keeps it; a
-  // halted scheduler means logout's purge has begun.
-  if (progressed && !syncHalted()) {
-    await updateDm17Cursor(ctx.self, { relayOldest, relayExhaustedAt }, { pruneRelaysTo: ctx.relays });
+  await Promise.all(pending.map((relay) => walkRelay(relay).catch((error: unknown) => fail(relay, error))));
+  if (progressed && !syncHalted()) await updateDm17Cursor(ctx.self, {}, { pruneRelaysTo: ctx.relays });
+  if (stalled.length > 0) logSync("dm", `history walk went on without ${stalled.join("; ")}`);
+  if (pagesRead > 0) {
+    // New wraps of a page the round stopped opening (a decline, a teardown): read again later.
+    const left = wrapsNew - opened - unopened;
+    const why = [...rejected].sort((a, b) => b[1] - a[1]).map(([reason, n]) => `${n}× ${reason}`).join("; ");
+    const at = Object.entries(reached)
+      .map(([relay, until]) => `${relay.replace(/^wss:\/\//, "")} ${traceUntil(until)}`)
+      .join(", ");
+    logSync(
+      "dm",
+      `history round: ${wrapsRead} wraps in ${pagesRead} page(s), ${wrapsRead - wrapsNew} already seen; opened ${opened} of ${
+        wrapsNew} new${why ? ` (not opened: ${why})` : ""}${left > 0 ? `, ${left} left for a later round` : ""}${
+        at ? `; walk at ${at}` : ""}`,
+    );
   }
   const after = await readDm17Cursor(ctx.self);
   return {
@@ -882,6 +1224,8 @@ export async function walkDm17History(ctx: SyncCtx, signal: AbortSignal): Promis
     progressed,
     failed: failed || declined,
     mostlyUnopened: unopened > opened,
+    signerUsed: opened + unopened > 0,
+    ...(waiting.length > 0 ? { waiting: Promise.race(waiting).then(() => undefined, () => undefined) } : {}),
   };
 }
 
@@ -894,12 +1238,24 @@ registerSyncTopic("dm17hist:", {
     const ctx = historyCtxs.get(topic.slice("dm17hist:".length));
     if (!ctx) throw new Error(`no DM history context for ${topic}`);
     const outcome = await walkDm17History(ctx, signal);
+    // A page the round went on without runs the walk again once it lands, unless a
+    // remote signer's pause is about to.
+    void outcome.waiting?.then(() => {
+      if (!historyPauses.has(topic)) invalidateSyncTopic(topic);
+    });
     if (signal.aborted) return;
     // A failure that got nowhere backs off through the scheduler rather than spinning.
-    if (outcome.failed && !outcome.progressed) throw new Error("DM history walk made no progress");
-    // A round that mostly fetched what wouldn't open waits for the stale pass.
-    if (!outcome.more || !outcome.progressed || outcome.mostlyUnopened) return;
-    if (!signerNeedsApproval(ctx.method)) {
+    if (outcome.failed && !outcome.progressed && !outcome.waiting) throw new Error("DM history walk made no progress");
+    // A round that mostly fetched what wouldn't open waits for the stale pass, unless a page
+    // still out runs the walk again as it lands.
+    if (!outcome.more || !outcome.progressed || outcome.mostlyUnopened) {
+      if (outcome.mostlyUnopened && outcome.more && !outcome.waiting) {
+        logSync("dm", "history walk: mostly unopened, so the next round waits for the hourly pass");
+      }
+      return;
+    }
+    // The pause spares a slow signer: a round of pages already open asked it nothing.
+    if (!historyPausesFor(ctx.method) || !outcome.signerUsed) {
       invalidateSyncTopic(topic);
       return;
     }
@@ -988,6 +1344,18 @@ function useDm17SyncCtx(): SyncCtx | undefined {
 export function useDm17ForegroundSync(): void {
   const ctx = useDm17SyncCtx();
   const epoch = useResumeEpoch(RESUME_MIN_AWAY_MS);
+
+  // A relay that joins the DM set (the published 10050 lands after the config's relays,
+  // and senders deliver there) is read now, in a pass already running if there is one,
+  // not at the next poll.
+  const relaysSeen = useRef<{ self: string; relays: Set<string> } | undefined>(undefined);
+  useEffect(() => {
+    if (!ctx) return;
+    const before = relaysSeen.current;
+    relaysSeen.current = { self: ctx.self, relays: new Set(ctx.relays) };
+    if (before?.self !== ctx.self || ctx.relays.every((relay) => before.relays.has(relay))) return;
+    void syncDm17Inbox(ctx, { force: true, interactive: false });
+  }, [ctx]);
 
   useEffect(() => {
     if (!ctx) return;

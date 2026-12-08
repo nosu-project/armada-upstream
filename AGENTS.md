@@ -264,7 +264,12 @@ reports.
   new background read passes `idleMs` rather than a short total timeout, and so
   does a page of 200+ that someone is waiting on: it can wait unsent in the queue
   for a bulk slot past any fixed total (the DM history pages failed at 8 s that
-  way).
+  way). Not waiting is not giving up: where other work is held behind a read (a
+  round of the DM history walk, an older DM page someone scrolled to), it goes on
+  without a relay that has sent nothing for a while and leaves the REQ on the
+  wire, and the answer is taken when it lands (`heldHistoryPages`; the batcher
+  joins the same page asked again). Waited out, one relay that answered late or
+  never held every relay's walk, and the background lane, for minutes.
 - **Waiting must not starve what is on screen.** Once nothing gives up, a read
   that waits holds whatever it holds, so: at most 4 of a connection's 16 slots
   carry a page that may be megabytes (a `limit` of 200+, `REQ_BULK_WINDOW`),
@@ -1221,6 +1226,24 @@ exists for the check and for translators.
   provably never published a list, so there is no existing/failed-read list to
   clobber. It is scoped structurally to the generate path (existing-key logins
   never reach it) and is the only place an unsolicited list publish is allowed.
+- **A settings document is published only by a device that knows the
+  account's copy.** A NIP-78 settings document is replaced whole by its newest
+  edition, on every device, so a fresh device publishing before its reads land
+  replaces the account's settings with defaults (a cold login took one account's
+  rail folders this way). `useConfigDocSync` publishes a slice only once it has
+  applied that document's own copy, or once a read that every account relay
+  answered proved there is none (`settingsReadAuthority.ts`); until then an edit
+  stays local. Nor is the config a render showed before an apply ever an edit:
+  the apply moves the baseline in the same commit, and a debounce armed against
+  that stale render published a fresh device's empty rail over the layout it had
+  just applied (`baselineMovedPast`). The read state waits the same way
+  (`ReadStateProvider`), and its write merges in every stored copy, max per key
+  (`readStateToPublish`), so a flush that hadn't absorbed another device's reads
+  can't drop them. A config written by another tab never
+  counts as this tab's edit (`withOwnSyncedSlices`), and a settings root is never
+  minted automatically while any account relay hasn't answered. Keep all of these
+  when adding a synced setting or a writer; see `docs/settings-documents.md`,
+  "Rules a writer must keep".
 - **The account key signs exactly one NIP-78 document: the settings root**
   (`d = ${APP_ID}`, fixed-length plaintext, no other tags). Every other piece of
   private state — settings, GIF favorites, the DM index — is signed by a key

@@ -6,6 +6,8 @@ vi.mock("@/lib/nativeNotifications", () => ({ nativeDmCoverage: async () => cove
 
 import {
   dm17InboxFilter,
+  historyPausesFor,
+  InboxPassRelays,
   pageForwardRest,
   pageOlderDmWraps,
   queryWrapsPerRelay,
@@ -363,6 +365,28 @@ describe("syncDm17Inbox", () => {
     }
   });
 
+  it("reads a relay a caller adds while a pass is under way in that pass, and keeps its watermark", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const { pool, queries } = deferredPool();
+    const pass = syncDm17Inbox(syncCtx(pool, self, ["wss://config.example"]), { force: true });
+    await vi.waitFor(() => expect(queries.length).toBe(1));
+
+    // The published 10050 lands with one more relay while the first is still being read.
+    const joined = syncDm17Inbox(syncCtx(pool, self, ["wss://config.example", "wss://inbox.example"]));
+    await vi.waitFor(() => expect(queries.map((q) => q.url)).toEqual(["wss://config.example", "wss://inbox.example"]));
+    expect(queries[1].filter.since).toBeUndefined();
+    queries[1].resolve([]);
+    queries[0].resolve([]);
+    await expect(pass).resolves.toBe(true);
+    await expect(joined).resolves.toBe(true);
+
+    // One pass read both, and pruned neither.
+    expect(queries).toHaveLength(2);
+    const cursor = await readDm17Cursor(self);
+    expect(cursor?.relayNewest?.["wss://config.example"]).toBeGreaterThan(0);
+    expect(cursor?.relayNewest?.["wss://inbox.example"]).toBeGreaterThan(0);
+  });
+
   it("does not ask a relay the background service has covered since its last full read", async () => {
     const self = getPublicKey(generateSecretKey());
     const url = "wss://covered.example";
@@ -395,6 +419,24 @@ describe("syncDm17Inbox", () => {
     await expect(syncDm17Inbox(ctx, { force: true })).resolves.toBe(true);
     expect(queries).toHaveLength(1);
     coverage.map = new Map();
+  });
+});
+
+describe("InboxPassRelays", () => {
+  it("hands a pass the relays named before it could start reads, then each as named, until it closes", () => {
+    const relays = new InboxPassRelays(["wss://a.example"]);
+    expect(relays.cover(["wss://a.example", "wss://b.example"])).toBe(true);
+    const started: string[][] = [];
+    expect(relays.open((urls) => started.push(urls))).toEqual(["wss://b.example"]);
+    expect(relays.cover(["wss://a.example", "wss://c.example"])).toBe(true);
+    expect(started).toEqual([["wss://c.example"]]);
+
+    relays.close();
+    // Nothing new: still covered. Something new: the caller has to read it in a pass of its own.
+    expect(relays.cover(["wss://b.example", "wss://c.example"])).toBe(true);
+    expect(relays.cover(["wss://d.example"])).toBe(false);
+    expect(started).toHaveLength(1);
+    expect([...relays.named]).toEqual(["wss://a.example", "wss://b.example", "wss://c.example"]);
   });
 });
 
@@ -482,6 +524,47 @@ describe("walkDm17History", () => {
     expect(deep.asked.length + shallow.asked.length).toBe(asks);
   });
 
+  it("starts below a relay's first inbox read rather than reading it again", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const relay = pagingRelay(series("w", 600, 10_000));
+    const ctx = syncCtx({ relay: () => relay }, self, ["wss://deep.example"]);
+
+    // The first read of a relay is its newest page, and it was opened.
+    await expect(syncDm17Inbox(ctx, { force: true })).resolves.toBe(true);
+    expect(relay.asked[0]).not.toHaveProperty("since");
+    expect((await readDm17Cursor(self))?.relayOldest?.["wss://deep.example"]).toBe(10_099);
+
+    await walkDm17History(ctx, new AbortController().signal);
+    expect(relay.asked.slice(1).map((f) => f.until)).toEqual([10_099, 9_999]);
+  });
+
+  it("fails a relay that answers past the until it was asked, rather than walking the same page again", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const all = series("i", 20, 1_000);
+    const ignoring = { query: async () => all };
+    await updateDm17Cursor(self, { relayOldest: { "wss://ignores.example": 1_005 } });
+    const ctx = syncCtx({ relay: () => ignoring }, self, ["wss://ignores.example"]);
+
+    const outcome = await walkDm17History(ctx, new AbortController().signal);
+    expect(outcome).toMatchObject({ failed: true, progressed: false, signerUsed: false });
+    expect((await readDm17Cursor(self))?.relayOldest?.["wss://ignores.example"]).toBe(1_005);
+  });
+
+  it("reports a round of pages already opened as one that asked the signer nothing", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const wraps = series("u", 30, 1_000);
+    const first = pagingRelay(wraps);
+    const second = pagingRelay(wraps);
+    const pool = { relay: (url: string) => (url.includes("first") ? first : second) };
+    const signal = new AbortController().signal;
+
+    await expect(walkDm17History(syncCtx(pool, self, ["wss://first.example"]), signal))
+      .resolves.toMatchObject({ progressed: true, signerUsed: true });
+    // The second relay holds only what the first one's walk opened: no pause is owed after it.
+    await expect(walkDm17History(syncCtx(pool, self, ["wss://first.example", "wss://second.example"]), signal))
+      .resolves.toMatchObject({ progressed: true, signerUsed: false, more: false });
+  });
+
   it("does nothing in the background for an approval-gated signer the user has not allowed", async () => {
     const self = getPublicKey(generateSecretKey());
     const relay = pagingRelay(series("x", 10, 1_000));
@@ -517,8 +600,161 @@ describe("walkDm17History", () => {
   });
 });
 
+describe("historyPausesFor", () => {
+  it("rests between rounds only for a signer each decrypt reaches over a relay or an app switch", () => {
+    expect(historyPausesFor("bunker")).toBe(true);
+    expect(historyPausesFor("x-android-signer")).toBe(true);
+    expect(historyPausesFor(undefined)).toBe(true);
+    expect(historyPausesFor("extension")).toBe(false);
+    expect(historyPausesFor("nsec")).toBe(false);
+  });
+});
+
+describe("walkDm17History with a slow relay", () => {
+  it("goes on without a relay whose page is slow, and takes that page in a later round rather than asking again", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const fast = pagingRelay(series("f", 30, 1_000));
+    const slowWraps = pagingRelay(series("s", 20, 5_000));
+    let land!: () => void;
+    const landed = new Promise<void>((resolve) => (land = resolve));
+    const slowAsked: NostrFilter[] = [];
+    const slow = {
+      query: async (filters: NostrFilter[]) => {
+        slowAsked.push(filters[0]);
+        await landed;
+        return slowWraps.query(filters);
+      },
+    };
+    const ctx = syncCtx({ relay: (url: string) => (url.includes("slow") ? slow : fast) }, self, ["wss://slow.example", "wss://fast.example"]);
+    const signal = new AbortController().signal;
+
+    // The fast relay is walked to its end while the slow one's first page is still out.
+    const first = await walkDm17History(ctx, signal, 50);
+    expect(first).toMatchObject({ progressed: true, failed: false, more: true });
+    expect(first.waiting).toBeInstanceOf(Promise);
+    let cursor = await readDm17Cursor(self);
+    expect(cursor?.relayExhaustedAt?.["wss://fast.example"]).toBeGreaterThan(0);
+    expect(cursor?.relayOldest?.["wss://slow.example"]).toBeUndefined();
+
+    // Still out: the next round neither waits on it nor asks again.
+    const meanwhile = await walkDm17History(ctx, signal, 50);
+    expect(meanwhile).toMatchObject({ progressed: false, failed: false, more: true });
+    expect(slowAsked).toHaveLength(1);
+
+    land();
+    await first.waiting;
+    const second = await walkDm17History(ctx, signal, 50);
+    expect(second).toMatchObject({ progressed: true, more: false });
+    // The page that landed was taken as it was: only the next one was asked for.
+    expect(slowAsked.map((f) => f.until)).toEqual([undefined, 4_999]);
+    cursor = await readDm17Cursor(self);
+    expect(cursor?.relayExhaustedAt?.["wss://slow.example"]).toBeGreaterThan(0);
+  });
+
+  it("walks every relay side by side, so one relay's page holds back only that relay", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const fast = pagingRelay(series("g", 30, 1_000));
+    const slowWraps = pagingRelay(series("t", 20, 5_000));
+    let land!: () => void;
+    const landed = new Promise<void>((resolve) => (land = resolve));
+    const slow = {
+      query: async (filters: NostrFilter[]) => {
+        await landed;
+        return slowWraps.query(filters);
+      },
+    };
+    const ctx = syncCtx({ relay: (url: string) => (url.includes("slow") ? slow : fast) }, self, ["wss://slow.example", "wss://fast.example"]);
+
+    // A wait far longer than the test: the fast relay is walked out while the slow page is out.
+    const walk = walkDm17History(ctx, new AbortController().signal, 60_000);
+    await vi.waitFor(async () => expect((await readDm17Cursor(self))?.relayExhaustedAt?.["wss://fast.example"]).toBeGreaterThan(0));
+    expect(fast.asked).toHaveLength(2);
+    land();
+    await expect(walk).resolves.toMatchObject({ progressed: true, more: false });
+    expect((await readDm17Cursor(self))?.relayExhaustedAt?.["wss://slow.example"]).toBeGreaterThan(0);
+  });
+
+  it("opens a wrap two relays hold once, though it reads them side by side", async () => {
+    const sk = generateSecretKey();
+    const self = getPublicKey(sk);
+    const sender = new NSecSigner(generateSecretKey());
+    const rumor = buildDmRumor({ kind: KIND_DM_CHAT, content: "on both relays", tags: dmChatTags([self]), pubkey: await sender.getPublicKey(), createdAt: Math.floor(Date.now() / 1000) - 600 });
+    const wrap = await wrapDmSeal(await sealDmRumor(rumor, self, sender), self);
+    const base = new NSecSigner(sk);
+    let decrypts = 0;
+    const signer = {
+      getPublicKey: () => base.getPublicKey(),
+      signEvent: base.signEvent.bind(base),
+      nip44: {
+        encrypt: base.nip44.encrypt.bind(base.nip44),
+        decrypt: (pubkey: string, ciphertext: string) => {
+          decrypts++;
+          return base.nip44.decrypt(pubkey, ciphertext);
+        },
+      },
+    };
+    const one = pagingRelay([wrap]);
+    const two = pagingRelay([wrap]);
+    const ctx = { ...syncCtx({ relay: (url: string) => (url.includes("one") ? one : two) }, self, ["wss://one.example", "wss://two.example"]), signer: signer as never };
+
+    const outcome = await walkDm17History(ctx, new AbortController().signal);
+    expect(outcome).toMatchObject({ progressed: true, failed: false, more: false });
+    // A wrap and its seal: two decrypts, once.
+    expect(decrypts).toBe(2);
+    expect(one.asked).toHaveLength(2);
+    expect(two.asked).toHaveLength(2);
+  });
+});
+
 describe("pageOlderDmWraps", () => {
   afterEach(() => _resetRelayHealthForTests());
+
+  it("fails a relay that sends nothing soon after another relay answered, leaving its read running", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const live = pagingRelay(series("l", 30, 1_000));
+    let silentSignal: AbortSignal | undefined;
+    const silent = {
+      query: vi.fn(),
+      queryStrict: vi.fn((_filters: NostrFilter[], opts: { signal: AbortSignal }) => {
+        silentSignal = opts.signal;
+        return new Promise<NostrEvent[]>((_resolve, reject) => opts.signal.addEventListener("abort", () => reject(opts.signal.reason)));
+      }),
+    };
+    const answering = { query: vi.fn(), queryStrict: vi.fn((filters: NostrFilter[]) => live.query(filters)) };
+    const ctx = syncCtx({ relay: (url: string) => (url.includes("silent") ? silent : answering) }, self, ["wss://silent.example", "wss://live.example"]);
+
+    const started = Date.now();
+    const page = await pageOlderDmWraps(ctx, 2_000, false, { quietMs: 60_000, graceMs: 50 });
+    // Not the quiet bound: the grace after the live relay's page.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // Only this caller stopped waiting; the batcher keeps the read itself on the wire.
+    expect(silentSignal?.aborted).toBe(true);
+    expect(page).toEqual({ oldest: 999, exhausted: false, scanned: 30 });
+  });
+
+  it("keeps waiting on a relay while its page keeps coming, past the grace", async () => {
+    const self = getPublicKey(generateSecretKey());
+    const fast = pagingRelay(series("a", 10, 1_000));
+    const streaming = pagingRelay(series("b", 10, 900));
+    const trickle = {
+      query: vi.fn(),
+      queryStrict: vi.fn(async (filters: NostrFilter[], opts: { signal: AbortSignal; onEvent?: (event: NostrEvent) => void }) => {
+        const out = await streaming.query(filters);
+        for (const event of out) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          opts.signal.throwIfAborted();
+          opts.onEvent?.(event);
+        }
+        return out;
+      }),
+    };
+    const answering = { query: vi.fn(), queryStrict: vi.fn((filters: NostrFilter[]) => fast.query(filters)) };
+    const ctx = syncCtx({ relay: (url: string) => (url.includes("trickle") ? trickle : answering) }, self, ["wss://trickle.example", "wss://fast.example"]);
+
+    // Its page takes ~200 ms, an event every 20 ms: four times the grace, never quiet for it.
+    const page = await pageOlderDmWraps(ctx, 2_000, false, { quietMs: 60_000, graceMs: 50 });
+    expect(page).toEqual({ oldest: 899, exhausted: true, scanned: 20 });
+  });
 
   it("waits each relay's page out by idleness, leaving a relay in its connection cooldown out as failed", async () => {
     const self = getPublicKey(generateSecretKey());

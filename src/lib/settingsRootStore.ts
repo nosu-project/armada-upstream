@@ -125,6 +125,35 @@ export async function resolveSettingsKeys(
   return keysFor(pubkey, root);
 }
 
+/**
+ * Whether this device holds the newest settings root on disk, or there is none:
+ * only then were the documents it reads the account's. A root on disk it hasn't
+ * opened (the signer hadn't answered) leaves them unread.
+ */
+export async function holdsNewestSettingsRoot(store: ArmadaEventStore, pubkey: string): Promise<boolean> {
+  return (await newestSettingsRootKeyringId(store, pubkey)) !== undefined;
+}
+
+/**
+ * The keyring id of the newest settings root on disk when this device holds it,
+ * `null` when there is no root on disk, `undefined` when there is one it doesn't hold.
+ */
+export async function newestSettingsRootKeyringId(
+  store: ArmadaEventStore,
+  pubkey: string,
+): Promise<string | null | undefined> {
+  let events: NostrRumor[];
+  try {
+    events = await store.query([settingsRootFilter(pubkey)]);
+  } catch {
+    return undefined;
+  }
+  const newest = newestSettingsRoot(events, pubkey);
+  if (!newest) return null;
+  const held = await loadHeld(pubkey);
+  return held?.eventId === newest.id ? settingsKeyring(held.root).id : undefined;
+}
+
 /** Whether this account already keeps Armada settings anywhere this device can see. */
 async function syncEstablished(store: ArmadaEventStore, pubkey: string): Promise<boolean> {
   try {
@@ -162,8 +191,9 @@ export interface EnsureSettingsRootOptions {
 
 /**
  * The account's keys, creating its root if it has none. A root is minted only
- * after the account relays CONFIRM they hold none: replaceable, so a second
- * root would orphan every document under the first.
+ * after the account relays CONFIRM they hold none (every one of them, unless
+ * `explicit`): replaceable, so a second root would orphan every document under
+ * the first.
  */
 export function ensureSettingsKeys(opts: EnsureSettingsRootOptions): Promise<SettingsKeys> {
   const running = inflight.get(opts.pubkey);
@@ -196,6 +226,11 @@ async function ensure(opts: EnsureSettingsRootOptions): Promise<SettingsKeys> {
     const adopted = await resolveSettingsKeys(store, signer, pubkey);
     if (adopted.keyring) return adopted;
     throw new Error("The account's settings root could not be decrypted");
+  }
+  // A relay that didn't answer may hold the root: a new one would replace it, and
+  // orphan every document under it. Only Sync now mints on a partial answer.
+  if (!opts.explicit && read.failed.length > 0) {
+    throw new Error("Not every account relay answered the settings root read");
   }
 
   const root = generateSettingsRoot();
