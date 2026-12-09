@@ -11,6 +11,7 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import type { ChannelTimelineEntry } from "@/components/chat/channelTimeline";
 import type { ChatMsg, ChatTransport, MessageReactions, ReactInput, ReactionTally, SendStatus } from "@/components/chat/transport";
 import type { DecryptedDM } from "@/hooks/useDirectMessages";
+import type { InboxMiss } from "@/lib/nip17/inboxDelivery";
 import type { OpenedDm } from "@/lib/nip17/protocol";
 import { t } from "@/i18n";
 
@@ -133,6 +134,11 @@ export function useDmTransport(
   legacyPinned: boolean;
   /** Resolves once rendered. Throws {@link LegacyFallbackRequired} unless `opts.allowLegacy`. */
   send: (text: string, tags?: string[][], opts?: { allowLegacy?: boolean }) => Promise<void>;
+  /** A NIP-17 message sent this session that some recipient's inbox has no copy of. */
+  inboxMissFor: (id: string) => InboxMiss | undefined;
+  retryInbox: (id: string) => void;
+  /** Recipients confirmed to publish no inbox list, whose app may not find NIP-17 messages. */
+  withoutInbox: string[];
 } {
   const { user } = useCurrentUser();
   // Undefined for a group, taking every kind-4 branch to its empty case.
@@ -450,5 +456,8 @@ export function useDmTransport(
     canDm17: dm17Enabled,
     legacyPinned: pref === "nip04",
     send: sendText,
+    inboxMissFor: dm17.inboxMissFor,
+    retryInbox: dm17.retryInbox,
+    withoutInbox: dm17.withoutInbox,
   };
 }

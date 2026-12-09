@@ -9,15 +9,15 @@
  *   Optimistic: the rumor id is computable synchronously.
  */
 
-import { relayMaxLimit } from "@/hooks/useRelayInfo";
+import { askRelayPowFloor, relayMaxLimit, relayPowFloor } from "@/hooks/useRelayInfo";
 import { useNostr } from "@nostrify/react";
 import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAppContext } from "@/hooks/useAppContext";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useDecryptConsent } from "@/hooks/useDecryptConsent";
-import { useDmRelayList, useDmRelaysForAll } from "@/hooks/useDmRelayList";
+import { useDmRelayList, usePeerInboxes, type PeerInbox } from "@/hooks/useDmRelayList";
 import { useEventStore } from "@/hooks/useEventStore";
 import { useMutedPubkeys } from "@/hooks/useMuteList";
 import { customEmojiReactionTags } from "@/hooks/useReactions";
@@ -86,6 +86,23 @@ import {
   type Dm17ConversationRow,
   type Dm17Cursor,
 } from "@/lib/nip17/dm17Store";
+import {
+  claimInboxRetry,
+  deliverWrap,
+  inboxMissesVersion,
+  missedInboxes,
+  noteInboxMiss,
+  readInboxMiss,
+  retryForPow,
+  subscribeInboxMisses,
+  upfrontPow,
+  type InboxMiss,
+  type PowRetry,
+  type PublishWrap,
+  type RecipientMiss,
+  type WrapDelivery,
+} from "@/lib/nip17/inboxDelivery";
+import { powDifficulty } from "@/lib/pow";
 import { persistDm17ThreadSnapshot, prewarmDm17ThreadSnapshot } from "@/lib/nip17/threadSnapshot";
 import {
   parseDmPeerSignal,
@@ -1388,6 +1405,31 @@ interface PendingPublish {
   opts?: { firstContact?: boolean };
 }
 
+function rumorOf(opened: OpenedDm): NostrRumor {
+  return {
+    id: opened.rumorId,
+    kind: opened.kind,
+    content: opened.content,
+    tags: opened.tags,
+    created_at: opened.createdAt,
+    pubkey: opened.author,
+  };
+}
+
+/** Kinds shown as a message row, the only place an inbox miss is reported. */
+function hasRow(kind: number): boolean {
+  return kind === KIND_DM_CHAT || kind === KIND_DM_FILE;
+}
+
+/** The lookup confirmed they list no inbox: the composer notice says so, not each message. */
+function knownWithoutInbox(found: ReadonlyMap<string, PeerInbox> | undefined, pubkey: string): boolean {
+  const inbox = found?.get(pubkey);
+  return !!inbox && inbox.confirmed && inbox.relays.length === 0;
+}
+
+/** How long a relay has to answer a wrap. */
+const WRAP_PUBLISH_MS = 8000;
+
 export interface Dm17Thread {
   /** Chat/file rumors, deletes applied, ascending. */
   messages: OpenedDm[];
@@ -1425,6 +1467,12 @@ export interface Dm17Thread {
   sendStatusFor: (id: string) => SendStatus | undefined;
   retry: (id: string) => void;
   discard: (id: string) => void;
+  /** Who a message sent this session didn't reach the inbox of, and why; undefined when it reached all. */
+  inboxMissFor: (id: string) => InboxMiss | undefined;
+  /** Send it again to just those recipients' inboxes, after looking them up again. */
+  retryInbox: (id: string) => void;
+  /** Recipients the lookup confirmed publish no inbox list, so their app may not find these messages. */
+  withoutInbox: string[];
   loadOlder: () => Promise<number>;
   hasMore: boolean;
   isLoadingOlder: boolean;
@@ -1458,14 +1506,20 @@ export function useDm17Thread(
     () => peers.filter((peer) => peer !== self),
     [peers, self],
   );
-  const inboxRelays = useDmRelaysForAll(recipients);
+  const inboxes = usePeerInboxes(recipients);
+  const resolveInboxes = inboxes.resolve;
+  const group = recipients.length > 1;
   // Same relay union the inbox sync uses.
   const myRelays = ctx?.relays ?? effectiveDmRelays(config);
 
   // Fall back to our own relays when no recipient has a 10050 inbox. A routing fact, not a
   // readiness signal: older clients never published 10050.
-  const hasPeerInbox = recipients.some((peer) => (inboxRelays.get(peer)?.length ?? 0) > 0);
+  const hasPeerInbox = recipients.some((peer) => (inboxes.byPeer.get(peer)?.relays.length ?? 0) > 0);
   const canSend = support && peers.length > 0 && (hasPeerInbox || myRelays.length > 0);
+  const withoutInbox = useMemo(
+    () => recipients.filter((peer) => knownWithoutInbox(inboxes.byPeer, peer)),
+    [recipients, inboxes.byPeer],
+  );
 
   const [pending, setPending] = useState<Map<string, PendingRumor>>(new Map());
   useEffect(() => setPending(new Map()), [self, conversation]);
@@ -1698,13 +1752,54 @@ export function useDm17Thread(
     void persistDm17ThreadSnapshot(self, conversation, rows);
   }, [self, conversation, query.data]);
 
+  const publishWrap = useCallback<PublishWrap>(
+    (url, wrap, signal) => nostr.relay(url).event(wrap, { signal }),
+    [nostr],
+  );
+
+  /**
+   * One recipient's wrap of `seal`, to their inbox and `own`: mined up front only where every
+   * inbox relay is known to ask for work, and once more after one refuses for it.
+   */
+  const deliverSeal = useCallback(
+    async (
+      seal: NostrEvent,
+      recipient: string,
+      inbox: readonly string[],
+      own: readonly string[],
+      wrapOpts: { firstContact?: boolean; expiresAt?: number },
+    ): Promise<WrapDelivery> => {
+      const pow = upfrontPow(await Promise.all(inbox.map(relayPowFloor)), powDifficulty());
+      const wrap = await wrapDmSeal(seal, recipient, { ...wrapOpts, pow });
+      const first = deliverWrap(publishWrap, wrap, recipient, inbox, own, AbortSignal.timeout(WRAP_PUBLISH_MS));
+      const retry: PowRetry = {
+        floorOf: askRelayPowFloor,
+        rewrap: (difficulty) => wrapDmSeal(seal, recipient, { ...wrapOpts, pow: difficulty }),
+        minedTo: Math.max(powDifficulty(), pow),
+      };
+      return {
+        stored: first.stored,
+        inbox: first.inbox.then(async (miss) => {
+          if (!miss) return undefined;
+          try {
+            return await retryForPow(miss, publishWrap, retry, WRAP_PUBLISH_MS);
+          } catch {
+            return miss;
+          }
+        }),
+      };
+    },
+    [publishWrap],
+  );
+
   /**
    * Seal + wrap + publish: one copy per recipient to their 10050 relays, plus a best-effort
    * self copy. Seals are SEQUENTIAL (NIP-07 rejects concurrent signEvent). All-or-nothing:
-   * any failure fails the send; re-delivery dedupes on rumor id.
+   * a wrap no relay took fails the send; re-delivery dedupes on rumor id. Resolves once
+   * stored; `inbox` settles after, with the recipients whose inbox has no copy.
    */
   const publishRumor = useCallback(
-    async (rumor: NostrRumor, opts?: { firstContact?: boolean }) => {
+    async (rumor: NostrRumor, opts?: { firstContact?: boolean }): Promise<{ inbox: Promise<RecipientMiss[]> }> => {
       if (!user?.signer.nip44 || !self || peers.length === 0) {
         throw new Error("NIP-17 not available");
       }
@@ -1712,19 +1807,12 @@ export function useDm17Thread(
 
       // The NIP-40 deadline is copied onto the seal and repeated on the wrap for relays.
       const expiresAt = expirationOf(rumor.tags);
+      // Waits out a lookup still running: read mid-lookup, the wraps reached only our relays.
+      const inboxesFound = recipients.length > 0 ? await resolveInboxes() : undefined;
 
-      const outgoing: Array<{ wrap: NostrEvent; targets: string[] }> = [];
+      const sealed: Array<{ recipient: string; seal: NostrEvent }> = [];
       for (const recipient of recipients) {
-        const seal = await sealDmRumor(rumor, recipient, signer);
-        const wrap = await wrapDmSeal(seal, recipient, {
-          firstContact: opts?.firstContact,
-          expiresAt,
-        });
-        // Their 10050 inbox unioned with our own DM relays, in case theirs is unreachable.
-        outgoing.push({
-          wrap,
-          targets: [...new Set([...(inboxRelays.get(recipient) ?? []), ...myRelays])],
-        });
+        sealed.push({ recipient, seal: await sealDmRumor(rumor, recipient, signer) });
       }
       const sealSelf = await sealDmRumor(rumor, self, signer);
       const wrapSelf = await wrapDmSeal(sealSelf, self, { expiresAt });
@@ -1737,21 +1825,31 @@ export function useDm17Thread(
       // For Note to Self the self copy IS the send; otherwise it's fire-and-forget.
       const selfPublish =
         myRelays.length > 0
-          ? nostr.group(myRelays).event(wrapSelf, { signal: AbortSignal.timeout(8000) })
+          ? nostr.group(myRelays).event(wrapSelf, { signal: AbortSignal.timeout(WRAP_PUBLISH_MS) })
           : Promise.resolve();
       if (recipients.length === 0) {
         await selfPublish;
-        return;
+        return { inbox: Promise.resolve([]) };
       }
       void selfPublish.catch(() => {});
 
-      await Promise.all(
-        outgoing.map(({ wrap, targets }) =>
-          nostr.group(targets).event(wrap, { signal: AbortSignal.timeout(8000) }),
+      // Their 10050 inbox unioned with our own DM relays, in case theirs is unreachable.
+      const deliveries = await Promise.all(
+        sealed.map(({ recipient, seal }) =>
+          deliverSeal(seal, recipient, inboxesFound?.get(recipient)?.relays ?? [], myRelays, {
+            firstContact: opts?.firstContact,
+            expiresAt,
+          }),
         ),
       );
+      await Promise.all(deliveries.map((delivery) => delivery.stored));
+      return {
+        inbox: missedInboxes(deliveries).then((missed) =>
+          missed.filter((miss) => !knownWithoutInbox(inboxesFound, miss.pubkey)),
+        ),
+      };
     },
-    [nostr, user, self, peers, recipients, inboxRelays, myRelays, eventStore],
+    [nostr, user, self, peers, recipients, resolveInboxes, deliverSeal, myRelays, eventStore],
   );
 
   /**
@@ -1774,17 +1872,33 @@ export function useDm17Thread(
       });
       void (async () => {
         try {
+          let inbox: Promise<RecipientMiss[]> | undefined;
           // Sequential: an edit must not race its own tombstone.
-          for (const item of items) await publishRumor(item.rumor, item.opts);
+          for (const item of items) {
+            const sent = await publishRumor(item.rumor, item.opts);
+            if (item.rumor.id === visibleId) inbox = sent.inbox;
+          }
           // Keep the optimistic row until the query reads it back (see the prune effect).
           if (self) await writeDm17Rumors(self, items.map((item) => item.opened));
           for (const item of items) setStatus(item.rumor.id, undefined);
+          // Reported after the row reads as sent: a silent inbox relay takes the whole timeout.
+          const visible = items.find((item) => item.rumor.id === visibleId);
+          if (self && inbox && visible && hasRow(visible.rumor.kind)) {
+            const rumorIds = items.map((item) => item.rumor.id);
+            void inbox.then((missed) =>
+              noteInboxMiss(
+                self,
+                visibleId,
+                missed.length > 0 ? { rumorIds, recipients: missed, group, retrying: false } : undefined,
+              ),
+            );
+          }
         } catch {
           setStatus(visibleId, "failed");
         }
       })();
     },
-    [publishRumor, setStatus, self],
+    [publishRumor, setStatus, self, group],
   );
 
   const dispatchRumor = useCallback(
@@ -1975,21 +2089,64 @@ export function useDm17Thread(
         dispatchBatch(entry.batch, id);
         return;
       }
-      const o = entry.opened;
-      const rumor: NostrRumor = {
-        id: o.rumorId,
-        kind: o.kind,
-        content: o.content,
-        tags: o.tags,
-        created_at: o.createdAt,
-        pubkey: o.author,
-      };
-      dispatchRumor(rumor, o);
+      dispatchRumor(rumorOf(entry.opened), entry.opened);
     },
     [pending, dispatchBatch, dispatchRumor],
   );
 
   const discard = dropPending;
+
+  const missesVersion = useSyncExternalStore(subscribeInboxMisses, inboxMissesVersion);
+  // Re-made whenever a miss changes, so rows read theirs again; a row with none stays undefined.
+  const inboxMissFor = useCallback(
+    (id: string) => (self ? readInboxMiss(self, id) : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [self, missesVersion],
+  );
+
+  // A retry finds its rumors among what is loaded when it is asked for.
+  const loadedRef = useRef({ rows: query.data, pending });
+  loadedRef.current = { rows: query.data, pending };
+
+  /**
+   * Sends a message again to the recipients whose inbox missed it, after looking their
+   * inboxes up again, and to their inbox alone: our own relays hold the first copy.
+   */
+  const retryInbox = useCallback(
+    (id: string) => {
+      if (!self || !user?.signer.nip44) return;
+      const miss = claimInboxRetry(self, id);
+      if (!miss) return;
+      const signer = user.signer as unknown as Dm17Signer;
+      const loaded = new Map<string, OpenedDm>();
+      for (const row of loadedRef.current.rows ?? []) loaded.set(row.rumorId, row);
+      for (const entry of loadedRef.current.pending.values()) loaded.set(entry.opened.rumorId, entry.opened);
+      void (async () => {
+        let recipients = miss.recipients;
+        try {
+          const found = await resolveInboxes({ fresh: true });
+          const resend = miss.recipients.filter(({ pubkey }) => !knownWithoutInbox(found, pubkey));
+          for (const rumorId of miss.rumorIds) {
+            const opened = loaded.get(rumorId);
+            if (!opened) throw new Error("Message is no longer loaded");
+            const rumor = rumorOf(opened);
+            const deliveries: WrapDelivery[] = [];
+            for (const { pubkey } of resend) {
+              const seal = await sealDmRumor(rumor, pubkey, signer);
+              const wrapOpts = { expiresAt: expirationOf(rumor.tags) };
+              deliveries.push(await deliverSeal(seal, pubkey, found.get(pubkey)?.relays ?? [], [], wrapOpts));
+            }
+            const missed = await missedInboxes(deliveries);
+            if (rumorId === id) recipients = missed;
+          }
+        } catch {
+          // The misses stand as they were.
+        }
+        noteInboxMiss(self, id, recipients.length > 0 ? { ...miss, recipients, retrying: false } : undefined);
+      })();
+    },
+    [self, user, resolveInboxes, deliverSeal],
+  );
 
   /**
    * Publish one Mini App state update (kind 3310). Tags are built here so
@@ -2082,6 +2239,9 @@ export function useDm17Thread(
     sendStatusFor,
     retry,
     discard,
+    inboxMissFor,
+    retryInbox,
+    withoutInbox,
     loadOlder,
     hasMore,
     isLoadingOlder,
