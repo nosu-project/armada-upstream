@@ -11,6 +11,8 @@ interface InstagramEmbedProps {
   className?: string;
   /** Shown instead when the frame never renders (blocked or unavailable). */
   fallback: ReactNode;
+  /** Shown over the top of the frame's box until it reports having rendered. */
+  pending?: ReactNode;
 }
 
 /**
@@ -18,10 +20,10 @@ interface InstagramEmbedProps {
  * resized from its `{"type":"MEASURE"}` postMessage. Videos show only a poster:
  * inline playback is behind Instagram's login wall.
  */
-export function InstagramEmbed({ shortcode, className, fallback }: InstagramEmbedProps) {
+export function InstagramEmbed({ shortcode, className, fallback, pending }: InstagramEmbedProps) {
   const intl = useIntl();
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const { failed, markAlive, onLoad } = useEmbedLiveness(iframeRef);
+  const { failed, alive, markAlive, onLoad } = useEmbedLiveness(iframeRef);
   // Seeded from this session's last measure, so a remount doesn't grow into it.
   const [height, setHeight] = useState<number | null>(() => seenEmbedHeight(`instagram:${shortcode}`) ?? null);
 
@@ -58,9 +60,16 @@ export function InstagramEmbed({ shortcode, className, fallback }: InstagramEmbe
 
   return (
     <div
-      className={cn("max-w-md overflow-hidden clip-corner-lg", className)}
+      className={cn("relative max-w-md overflow-hidden clip-corner-lg", className)}
       onClick={(e) => e.stopPropagation()}
     >
+      {/* Over the frame's box rather than above it, so its reporting in moves nothing; inset
+          past the cut corner, and on the theme's background since the frame is white. */}
+      {!alive && pending && (
+        <div className="absolute inset-x-0 top-0 p-2">
+          <div className="w-fit max-w-full bg-background px-2 py-1 clip-corner">{pending}</div>
+        </div>
+      )}
       <iframe
         ref={iframeRef}
         src={`https://www.instagram.com/p/${shortcode}/embed/captioned/`}
