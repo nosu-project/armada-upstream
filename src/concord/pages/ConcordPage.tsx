@@ -350,7 +350,11 @@ function Banner({ banner }: { banner: ImagePointer | undefined }) {
         type="button"
         className="size-full overflow-hidden cursor-zoom-in"
         aria-label={intl.formatMessage({ id: "concordPage.viewBanner", defaultMessage: "View banner" })}
-        onClick={() => setOpen(true)}
+        onClick={(e) => {
+          // On a phone the banner sits inside the community menu's header button.
+          e.stopPropagation();
+          setOpen(true);
+        }}
       >
         <ThumbImg src={url} alt="" className="size-full object-cover" />
       </button>
@@ -3414,7 +3418,7 @@ function ConcordCommunityPage() {
       }}
       titleExpansion={
         community ? (
-          <SidebarHeaderMenu open={communityMenuOpen} onOpenChange={setCommunityMenuOpen}>
+          <SidebarHeaderMenu open={communityMenuOpen} onOpenChange={setCommunityMenuOpen} underBanner={!!folded?.metadata?.banner}>
                 {[
                 {
                   show: Object.keys(unreadByChannel).length > 0,
@@ -4084,9 +4088,10 @@ function ConcordCommunityPage() {
                               editorOps={editorOps}
                               onNewChannel={canManageChannels ? () => setCreatingChannel(true) : undefined}
                               onOpenInvites={() => selectPane("invites")}
-                              // Desktop lists the sections in the sidebar (ModerationNav).
-                              tab={autoSelectChannel ? settingsTab : undefined}
+                              tab={settingsTab}
                               onTabChange={setSettingsTab}
+                              // Desktop lists the sections in the sidebar (ModerationNav).
+                              tabStrip={!autoSelectChannel}
                             />
                           </Suspense>
                         )

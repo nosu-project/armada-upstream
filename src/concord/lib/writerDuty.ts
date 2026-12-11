@@ -32,6 +32,7 @@ import {
   verifyWriterCert,
   writerStart,
   writerWindows,
+  type CertCheck,
   type Ledger,
 } from "@/concord/lib/writers";
 
@@ -147,14 +148,14 @@ export function namedDeliveries(deliveries: readonly ParsedDelivery[], ledger: L
   return deliveries.filter((d) => d.form === "access" && d.scopeIdHex === scope && d.writer !== undefined && d.writer === names.get(Number(d.newEpoch)));
 }
 
-function certifies(communityId: Uint8Array, ledger: Ledger, epoch: number, writer: string, cert: string): boolean {
+function certifies(check: CertCheck, communityId: Uint8Array, ledger: Ledger, epoch: number, writer: string, cert: string): boolean {
   const certifier = certifierOf(ledger, epoch);
-  return certifier !== undefined && verifyWriterCert(certifier, certDigest(communityId, hex32(ledger.channel), epoch, hex32(writer)), cert);
+  return certifier !== undefined && check(certifier, certDigest(communityId, hex32(ledger.channel), epoch, hex32(writer)), cert);
 }
 
-function certifiesScoped(communityId: Uint8Array, ledger: Ledger, epoch: number, writer: string, rights: bigint, cert: string): boolean {
+function certifiesScoped(check: CertCheck, communityId: Uint8Array, ledger: Ledger, epoch: number, writer: string, rights: bigint, cert: string): boolean {
   const certifier = certifierOf(ledger, epoch);
-  return certifier !== undefined && verifyWriterCert(certifier, scopedCertDigest(communityId, hex32(ledger.channel), epoch, hex32(writer), rights), cert);
+  return certifier !== undefined && check(certifier, scopedCertDigest(communityId, hex32(ledger.channel), epoch, hex32(writer), rights), cert);
 }
 
 function blobFor(d: ParsedDelivery, member: string, scopeHex: string, epoch: number): boolean {
@@ -166,7 +167,7 @@ function blobFor(d: ParsedDelivery, member: string, scopeHex: string, epoch: num
  * Who epoch `e` vouches for, and for what: its minter whole, and each writer a vouching
  * delivery certified, at the widest rights its certificates cover (Vector `vouched_at`).
  */
-function vouchedAt(communityId: Uint8Array, ledger: Ledger, deliveries: readonly ParsedDelivery[], vouching: (d: string, e: number) => boolean, e: number): Map<string, Rights> {
+function vouchedAt(check: CertCheck, communityId: Uint8Array, ledger: Ledger, deliveries: readonly ParsedDelivery[], vouching: (d: string, e: number) => boolean, e: number): Map<string, Rights> {
   const out = new Map<string, Rights>();
   const widen = (p: string, r: Rights) => out.set(p, widenRights(out.get(p), r));
   const minter = minterOf(ledger, e);
@@ -180,8 +181,8 @@ function vouchedAt(communityId: Uint8Array, ledger: Ledger, deliveries: readonly
   };
   for (const d of deliveries) {
     if (Number(d.newEpoch) !== e || !vouching(d.deliverer, e)) continue;
-    for (const [w, c] of d.certs) if (!covered(w, "full") && certifies(communityId, ledger, e, w, c)) widen(w, "full");
-    for (const [w, c, r] of d.scoped) if (!covered(w, r) && certifiesScoped(communityId, ledger, e, w, r, c)) widen(w, r);
+    for (const [w, c] of d.certs) if (!covered(w, "full") && certifies(check, communityId, ledger, e, w, c)) widen(w, "full");
+    for (const [w, c, r] of d.scoped) if (!covered(w, r) && certifiesScoped(check, communityId, ledger, e, w, r, c)) widen(w, r);
   }
   return out;
 }
@@ -190,7 +191,7 @@ function vouchedAt(communityId: Uint8Array, ledger: Ledger, deliveries: readonly
  * Whom the live epoch's minting delivery left out after the epoch before vouched for
  * them, once every part of it is in (Vector `left_out`).
  */
-function leftOut(communityId: Uint8Array, ledger: Ledger, deliveries: readonly ParsedDelivery[], scopeHex: string, vouching: (d: string, e: number) => boolean): Set<string> {
+function leftOut(check: CertCheck, communityId: Uint8Array, ledger: Ledger, deliveries: readonly ParsedDelivery[], scopeHex: string, vouching: (d: string, e: number) => boolean): Set<string> {
   const live = currentWriterOf(ledger);
   if (!live) return new Set();
   const minter = minterOf(ledger, live.epoch);
@@ -200,7 +201,7 @@ function leftOut(communityId: Uint8Array, ledger: Ledger, deliveries: readonly P
   for (let i = 1; i <= parts; i++) if (!minting.some((d) => d.mint![0] === i)) return new Set();
   const prev = previousWriterEpoch(ledger);
   if (prev === undefined) return new Set();
-  return new Set([...vouchedAt(communityId, ledger, deliveries, vouching, prev).keys()].filter((p) => !minting.some((d) => blobFor(d, p, scopeHex, live.epoch))));
+  return new Set([...vouchedAt(check, communityId, ledger, deliveries, vouching, prev).keys()].filter((p) => !minting.some((d) => blobFor(d, p, scopeHex, live.epoch))));
 }
 
 /** Who holds the live certifier: its minter, and whom a certifier-scope delivery from the minter or a manager served (Vector `certifier_holders`). */
@@ -226,6 +227,11 @@ export interface WriterDutyInput {
   candidates: readonly string[];
   /** Every access delivery on the Channel's access plane. */
   deliveries: readonly ParsedDelivery[];
+  /**
+   * Whether a member's walk reaches a delivery (`readAccessPlanes`' `deep`): one buried past
+   * it still vouches and holds, but serves nobody, since a new device can't find it there.
+   */
+  reaches?: (d: ParsedDelivery) => boolean;
   /** Whether this device holds the live writer secret, and the live certifier. */
   holdsLive: boolean;
   holdsCertifier: boolean;
@@ -242,7 +248,6 @@ export interface WriterDutyInput {
   sentCertifier: ReadonlySet<string>;
 }
 
-/** One pass of the writer duty for one Channel (Vector `duty_for`). */
 /** Whether `h` may manage Channels, as {@link planWriterDuty} judges it. */
 function managesChannels(control: FoldedControl, h: string): boolean {
   return h === control.ownerHex || (!control.banned.has(h) && hasPermission(control.roster, h, Permissions.MANAGE_CHANNELS));
@@ -257,7 +262,8 @@ export function writerDutyMayAct(control: FoldedControl, me: string, holdsCertif
   return holdsCertifier || managesChannels(control, me);
 }
 
-export function planWriterDuty(i: WriterDutyInput): WriterPlan {
+/** One pass of the writer duty for one Channel (Vector `duty_for`). Pure, as `withCertsVerified` needs. */
+export function planWriterDuty(i: WriterDutyInput, check: CertCheck = verifyWriterCert): WriterPlan {
   const { control, me, channelIdHex: ch, nowMs: now } = i;
   const owner = control.ownerHex;
   const none: WriterPlan = { kind: "none" };
@@ -280,16 +286,21 @@ export function planWriterDuty(i: WriterDutyInput): WriterPlan {
   const { epoch } = current;
   const scope = bytesToHex(writerScope(hex32(ch)));
   const named = namedDeliveries(i.deliveries, ledger, ch);
+  // A delivery a new device of the member can't find there is handed again; it still vouches
+  // and holds, and still counts against minting over the epoch.
+  const reached = i.reaches ? named.filter(i.reaches) : named;
   const minted = (d: string, e: number) => d === minterOf(ledger, e);
   const trusted = (d: string, e: number) => minted(d, e) || posters.manages(d);
   const vouching = (d: string, e: number) => minted(d, e) || posters.vouchesAsManager(d);
   // At a certified epoch, served means handed a certificate too, one covering all they may write.
-  const certified = (p: string, e: number) =>
-    certifierOf(ledger, e) === undefined ||
-    named.some((d) => Number(d.newEpoch) === e && trusted(d.deliverer, e) && (
-      d.certs.some(([w, c]) => w === p && certifies(i.communityId, ledger, e, w, c)) ||
-      d.scoped.some(([w, c, r]) => w === p && rightsCover(r, posters.owed(p)) && certifiesScoped(i.communityId, ledger, e, w, r, c))));
-  const served = (p: string, e: number) => named.some((d) => Number(d.newEpoch) === e && trusted(d.deliverer, e) && blobFor(d, p, scope, e)) && certified(p, e);
+  const servedBy = (ds: readonly ParsedDelivery[]) => (p: string, e: number) =>
+    ds.some((d) => Number(d.newEpoch) === e && trusted(d.deliverer, e) && blobFor(d, p, scope, e)) &&
+    (certifierOf(ledger, e) === undefined ||
+      ds.some((d) => Number(d.newEpoch) === e && trusted(d.deliverer, e) && (
+        d.certs.some(([w, c]) => w === p && certifies(check, i.communityId, ledger, e, w, c)) ||
+        d.scoped.some(([w, c, r]) => w === p && rightsCover(r, posters.owed(p)) && certifiesScoped(check, i.communityId, ledger, e, w, r, c)))));
+  const served = servedBy(reached);
+  const servedAnywhere = reached === named ? served : servedBy(named);
   let handover: { epoch: number; recipients: string[] } | undefined;
   const finish = (p: WriterPlan): WriterPlan => {
     if (!handover) return p;
@@ -302,7 +313,7 @@ export function planWriterDuty(i: WriterDutyInput): WriterPlan {
     if (i.walked && [...holding].some((p) => p !== me && !posters.manages(p)) && i.due({ kind: "certifier" })) {
       return { kind: "backstop", act: { kind: "mint", cut: [] }, lanes: [{ kind: "certifier" }] };
     }
-    const out = [...vouchedAt(i.communityId, ledger, named, vouching, epoch)]
+    const out = [...vouchedAt(check, i.communityId, ledger, named, vouching, epoch)]
       .filter(([p]) => i.walked && p !== me && !posters.manages(p) && !stopped(ledger, epoch, p, now))
       .filter(([p, had]) => lostRights(control, p, ch, had))
       .filter(([p]) => me === owner || canActOnMember(control.roster, me, owner, p, Permissions.MANAGE_CHANNELS))
@@ -313,7 +324,9 @@ export function planWriterDuty(i: WriterDutyInput): WriterPlan {
       return { kind: "backstop", act, lanes: out.map(([member]) => ({ kind: "cut", member })) };
     }
     if (i.holdsCertifier) {
-      const owed = i.candidates.filter((p) => p !== me && posters.manages(p) && !holding.has(p) && !i.sentCertifier.has(p));
+      // A manager whose certifier lies past a walk's reach is handed it again, as a writer is.
+      const reachable = i.reaches ? certifierHolders(ledger, epoch, i.deliveries.filter(i.reaches), ch, pool, manager) : holding;
+      const owed = i.candidates.filter((p) => p !== me && posters.manages(p) && !reachable.has(p) && !i.sentCertifier.has(p));
       if (owed.length > 0) handover = { epoch, recipients: owed };
     }
     const starved = now - Math.max(live.at, i.postableSince) > STARVED_MS;
@@ -330,7 +343,7 @@ export function planWriterDuty(i: WriterDutyInput): WriterPlan {
     }
   }
   if (!i.holdsCertifier && !mayManage) return finish(none);
-  const left = leftOut(i.communityId, ledger, named, scope, vouching);
+  const left = leftOut(check, i.communityId, ledger, named, scope, vouching);
   const start = writerStart(ledger, epoch) ?? 0;
   const isStopped = (p: string) => stopped(ledger, epoch, p, now);
   const wasAway = (p: string) => i.history !== undefined && kickedInto(i.history, p, start);
@@ -343,8 +356,9 @@ export function planWriterDuty(i: WriterDutyInput): WriterPlan {
   }
   if (unserved.length === 0) return finish(none);
   if (i.holdsLive && i.holdsCertifier) return finish({ kind: "deliver", epoch, recipients: unserved });
-  // A fresh epoch's own deliveries get a while to land before anyone mints over it.
-  if (mayManage && now - live.at > STARVED_MS && unserved.some((p) => posters.writes(p)) && i.due({ kind: "unserved" })) {
+  // A fresh epoch's own deliveries get a while to land before anyone mints over it; one only
+  // buried is the keyholders' to hand again, not a reason to mint.
+  if (mayManage && now - live.at > STARVED_MS && unserved.some((p) => posters.writes(p) && !servedAnywhere(p, epoch)) && i.due({ kind: "unserved" })) {
     return finish({ kind: "backstop", act: { kind: "mint", cut: [] }, lanes: [{ kind: "unserved" }] });
   }
   return finish(none);

@@ -1,7 +1,7 @@
 /**
  * Whether a NIP-17 wrap reached its recipient's inbox: the kind-10050 relays their app
- * reads DMs from. Every wrap also goes to the sender's own DM relays, so a send that some
- * relay stored can still have missed the only place the recipient looks.
+ * reads DMs from. A wrap goes to that inbox alone (NIP-17), or to other relays only when no
+ * inbox was found, so a send some relay stored can still have missed where they look.
  *
  * Misses are remembered for the session, for the row's warning: relay URLs, their refusals
  * and who was missed, never plaintext. Cleared on logout with the other bounded maps.
@@ -69,19 +69,19 @@ async function attempt(publish: PublishWrap, url: string, wrap: NostrEvent, sign
 }
 
 /**
- * Publish one recipient's wrap to their inbox relays and to `own` (the sender's DM relays, a
- * fallback copy), answering apart whether it was stored anywhere and whether it reached the inbox.
+ * Publish one recipient's wrap to their inbox relays and to `elsewhere` (for someone with no
+ * inbox), answering apart whether it was stored anywhere and whether it reached the inbox.
  */
 export function deliverWrap(
   publish: PublishWrap,
   wrap: NostrEvent,
   recipient: string,
   inbox: readonly string[],
-  own: readonly string[],
+  elsewhere: readonly string[],
   signal: AbortSignal,
 ): WrapDelivery {
   const attempts = new Map<string, Promise<Attempt>>();
-  for (const url of [...inbox, ...own]) {
+  for (const url of [...inbox, ...elsewhere]) {
     if (!attempts.has(url)) attempts.set(url, attempt(publish, url, wrap, signal));
   }
   const inboxAttempts = [...new Set(inbox)].map((url) => attempts.get(url)!);
@@ -150,6 +150,33 @@ export async function retryForPow(
   const wrap = await retry.rewrap(difficulty);
   const targets = payable.filter(({ floor }) => floor <= difficulty).map(({ url }) => url);
   const after = await deliverWrap(publish, wrap, miss.pubkey, targets, [], AbortSignal.timeout(timeoutMs)).inbox;
+  if (!after) return undefined;
+  const again = new Map(after.cause === "refused" ? after.refusals.map((refusal) => [refusal.url, refusal]) : []);
+  return { ...miss, refusals: miss.refusals.map((refusal) => again.get(refusal.url) ?? refusal) };
+}
+
+/** NIP-42's prefix for a refusal until the connection authenticates. */
+const AUTH_REFUSAL = /^auth-required\s*:/i;
+
+/**
+ * A miss whose inbox relays stayed silent or asked for AUTH, offered the same wrap once more
+ * through `publishAfterAuth`, which waits out the connection's NIP-42 handshake first. A
+ * signer that prompts (Amber, a bunker) can take longer to sign the AUTH than a send waits,
+ * while the relay takes the wrap once it does; a duplicate counts as delivered. Undefined
+ * once one of them has it; otherwise the miss, with their new answers.
+ */
+export async function retryAfterAuth(
+  miss: RecipientMiss,
+  wrap: NostrEvent,
+  publishAfterAuth: PublishWrap,
+  timeoutMs: number,
+): Promise<RecipientMiss | undefined> {
+  if (miss.cause !== "refused") return miss;
+  const targets = miss.refusals
+    .filter(({ reason }) => reason === undefined || AUTH_REFUSAL.test(reason))
+    .map(({ url }) => url);
+  if (targets.length === 0) return miss;
+  const after = await deliverWrap(publishAfterAuth, wrap, miss.pubkey, targets, [], AbortSignal.timeout(timeoutMs)).inbox;
   if (!after) return undefined;
   const again = new Map(after.cause === "refused" ? after.refusals.map((refusal) => [refusal.url, refusal]) : []);
   return { ...miss, refusals: miss.refusals.map((refusal) => again.get(refusal.url) ?? refusal) };

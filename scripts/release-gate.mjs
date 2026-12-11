@@ -10,9 +10,14 @@
  * The world is built once, by the working tree's own code: a ranked community with
  * members who all posted, whose owner then turns "Require approval to post" on through
  * the real UI, so the writer keys every member needs are minted and delivered by the
- * production duties. Each Channel's access plane is then flooded with junk wraps above
- * those deliveries. Everything the app under test sees comes from three in-page relays
- * that disagree, so the same world works for any build back to the Concord protocol:
+ * production duties. Each Channel's access plane then holds a standing flood of junk wraps
+ * from the two days before those deliveries, which a whole read pages through and a
+ * member's newest-first walk never reaches. With --above N, each plane also carries N
+ * junk wraps dated after the deliveries and before the run, so the key a member walks
+ * down to lies N wraps deep, as on a plane that kept taking traffic after the member was
+ * served (a fresh device of an old member). Everything the app under test sees comes from
+ * three in-page relays that disagree, so the same world works for any build back to the
+ * Concord protocol:
  *
  *   stale.invalid  never received the owner's gate (its control edits, the deliveries)
  *   slow.invalid   has everything, answers 3 s late
@@ -26,6 +31,10 @@
  * connections with something to send (as TCP shares a phone's), and a socket takes
  * --connect-ms to open: a mobile link, where what a read waits behind is the whole
  * device's traffic.
+ *
+ * The relays reconcile (NIP-77) over what each holds, flaky refusing every third NEG-OPEN as
+ * it does a REQ. --base-sync and --head-sync set a side's `armada:planeSync` (walk, vector,
+ * early, early-hold), to measure one build against itself reading planes another way.
  *
  * Each run is a fresh install: log in as a member, accept the invite, open #general.
  * Measured: when the composer first says the posting key is on its way and when it
@@ -48,6 +57,8 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from "nostr-tools";
 
+import { negentropyRelay } from "../src/test/negentropyRelay.ts";
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -59,6 +70,8 @@ const flag = (name) => args.includes(`--${name}`);
 const git = (...a) => execFileSync("git", a, { cwd: root, encoding: "utf8" }).trim();
 const BASE = opt("base", git("describe", "--tags", "--abbrev=0"));
 const HEAD = opt("head", "working tree");
+/** Each side's `armada:planeSync` (walk | vector | early | early-hold): one build measured against itself in another mode. */
+const SYNC = { base: opt("base-sync", ""), head: opt("head-sync", "") };
 const RUNS = Number(opt("runs", "2"));
 const WINDOW_SEC = Number(opt("window", "240"));
 const IDLE_SEC = Number(opt("idle", "120"));
@@ -69,6 +82,8 @@ const CHANNELS = Number(opt("channels", "4"));
 const FLOOD = Number(opt("flood", "1000"));
 /** Each flood wrap's payload, KB: a real plane delivery runs tens of KB. */
 const FLOOD_KB = Number(opt("flood-kb", "20"));
+/** Junk wraps per plane dated after the deliveries, so a member's key lies that deep (0: none). */
+const ABOVE = Number(opt("above", "0"));
 /** What each relay connection delivers, KB/s: traffic costs time, as it does on a phone. */
 const BANDWIDTH_KBPS = Number(opt("bandwidth", "1000"));
 /** One link every connection shares, KB/s (0: none), and how long a socket takes to open over it. */
@@ -267,6 +282,25 @@ function installGateRelays({ bandwidthKBps, linkKBps, connectMs, mute }) {
           stats.published.push(e);
           for (const s of sockets) for (const [sub, fs] of s.subs) if (!(mute && s.h === "mute") && fs.some((f) => matches(e, f))) s.reply(["EVENT", sub, e]);
         });
+      } else if (msg[0] === "NEG-OPEN" || msg[0] === "NEG-MSG") {
+        // NIP-77, answered by Node over this relay's own events (`negentropyRelay`).
+        const sub = msg[1];
+        if (msg[0] === "NEG-OPEN") {
+          tally(this.h).reqs++;
+          if (this.h === "flaky" && ++this.n % 3 === 0) {
+            tally(this.h).closed++;
+            this.reply(["NEG-ERR", sub, "rate-limited: slow down"]);
+            return;
+          }
+          if (mute && this.h === "mute") return;
+        }
+        const [op, filter, query] = msg[0] === "NEG-OPEN" ? ["open", msg[2], msg[3]] : ["msg", null, msg[2]];
+        void window.__gateNeg(this.h, sub, op, filter, query).then(
+          (out) => this.reply(["NEG-MSG", sub, out]),
+          (err) => this.reply(["NEG-ERR", sub, `error: ${String(err).slice(0, 80)}`]),
+        );
+      } else if (msg[0] === "NEG-CLOSE") {
+        void window.__gateNeg(this.h, msg[1], "close", null, null);
       } else if (msg[0] === "CLOSE") {
         this.subs.delete(msg[1]);
       } else if (msg[0] === "AUTH") {
@@ -292,12 +326,34 @@ function installGateRelays({ bandwidthKBps, linkKBps, connectMs, mute }) {
 }
 
 /** A fresh context (fresh storage) on `origin`; its relays serve `holder.world`, read at each page load. */
-async function newPage(browser, origin, holder, { mute = false, linkKBps = 0, connectMs = 0 } = {}) {
+/** A filter's match, as the in-page relays judge one. */
+const matchesFilter = (e, f) =>
+  (!f.ids || f.ids.includes(e.id)) &&
+  (!f.authors || f.authors.includes(e.pubkey)) &&
+  (!f.kinds || f.kinds.includes(e.kind)) &&
+  (f.since === undefined || e.created_at >= f.since) &&
+  (f.until === undefined || e.created_at <= f.until);
+
+async function newPage(browser, origin, holder, { mute = false, linkKBps = 0, connectMs = 0, sync = "" } = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, baseURL: origin, serviceWorkers: "block" });
   // Nothing leaves the machine: only the build's own origin is reachable.
   await context.route(/^https?:\/\//, (route) => (route.request().url().startsWith(origin) ? route.fallback() : route.abort()));
   await context.route("**/__gate-world.json", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify(holder.world) }));
   await context.addInitScript(installGateRelays, { bandwidthKBps: BANDWIDTH_KBPS, linkKBps, connectMs, mute });
+  // The relay side of NIP-77, per relay and subscription, over what that relay holds.
+  const negs = new Map();
+  await context.exposeFunction("__gateNeg", (host, sub, op, filter, query) => {
+    const key = `${host}|${sub}`;
+    if (op === "close") return void negs.delete(key);
+    if (op === "open") {
+      const lacks = host === "stale" ? new Set(holder.world.notOnStale) : new Set();
+      negs.set(key, negentropyRelay(holder.world.events.filter((e) => !lacks.has(e.id) && matchesFilter(e, filter))));
+    }
+    const neg = negs.get(key);
+    if (!neg) throw new Error("no such reconciliation");
+    return neg.reconcile(query);
+  });
+  if (sync) await context.addInitScript((mode) => localStorage.setItem("armada:planeSync", mode), sync);
   const page = await context.newPage();
   return { context, page };
 }
@@ -412,14 +468,39 @@ async function buildWorld(browser, origin) {
     generalId: seeded.channelIds[0],
     invitePath: seeded.invitePath,
     planes: seeded.planes.map((p) => p.pk),
+    // For --above, signed at run time: junk dated before the run but after every delivery.
+    planeSks: seeded.planes.map((p) => p.sk),
+    deliveredAt: Math.max(...published.map((e) => e.created_at)),
   };
+}
+
+/**
+ * `w`'s world with {@link ABOVE} junk wraps on every plane, dated evenly between the
+ * newest delivery and now, so a member's newest-first walk passes them all before its key.
+ */
+function withAbove(w) {
+  if (ABOVE <= 0) return w.world;
+  if (!w.planeSks) throw new Error("--above needs a world built by this version of the gate: run once without --world");
+  const from = w.deliveredAt + 1;
+  const span = Math.max(0, Math.floor(Date.now() / 1000) - 1 - from);
+  const above = [];
+  for (const skHex of w.planeSks) {
+    const sk = Uint8Array.from(Buffer.from(skHex, "hex"));
+    for (let i = 0; i < ABOVE; i++) {
+      const k = i % w.world.pool.length;
+      const e = finalizeEvent({ kind: 1059, content: w.world.pool[k], tags: [["p", getPublicKey(generateSecretKey())]], created_at: from + Math.floor((i * span) / ABOVE) }, sk);
+      above.push({ ...e, content: `\u0000pool:${k}` });
+    }
+  }
+  console.log(`  ${ABOVE} junk wrap(s) per plane above the deliveries, over ${span}s`);
+  return { ...w.world, events: [...w.world.events, ...above] };
 }
 
 // ── One run ──────────────────────────────────────────────────────────────────
 
-async function run(browser, origin, w, label) {
+async function run(browser, origin, w, label, sync = "") {
   // The world is built at full speed; the shared link is the run's.
-  const { context, page } = await newPage(browser, origin, { world: w.world }, { mute: flag("mute"), linkKBps: LINK_KBPS, connectMs: CONNECT_MS });
+  const { context, page } = await newPage(browser, origin, { world: w.world }, { mute: flag("mute"), linkKBps: LINK_KBPS, connectMs: CONNECT_MS, sync });
   // The page's memory floor: its JS heap after a forced GC, with its DOM nodes and listeners.
   const cdp = await context.newCDPSession(page);
   await cdp.send("Performance.enable");
@@ -501,6 +582,9 @@ async function run(browser, origin, w, label) {
     )
     .catch(() => null);
 
+  // Every REQ of the settle span, to name what the first minutes' bytes were asked by.
+  const settleReqs = await page.evaluate(() => window.__gateStats.reqs);
+  writeFileSync(resolve(OUT, `release-gate-settle-reqs-${label.replace(/[^\w.-]+/g, "_")}.json`), JSON.stringify(settleReqs, null, 1));
   await page.evaluate(() => {
     window.__gateStats.byHost = {};
     window.__gateStats.byAuthor = {};
@@ -585,12 +669,14 @@ try {
     ? JSON.parse(readFileSync(resolve(OUT, "release-gate-world.json"), "utf8"))
     : await buildWorld(browser, builder.origin);
   writeFileSync(resolve(OUT, "release-gate-world.json"), JSON.stringify(worldBuild));
+  const served = { ...worldBuild, world: withAbove(worldBuild) };
 
   const results = { base: [], head: [] };
   const sides = { base: BASE, head: HEAD };
   for (let i = 0; i < RUNS; i++) {
     for (const side of i % 2 ? ["head", "base"] : ["base", "head"]) {
-      results[side].push(await run(browser, servers[sides[side]].origin, worldBuild, `${side} ${sides[side]} #${i + 1}`));
+      const label = `${side} ${sides[side]}${SYNC[side] ? ` [${SYNC[side]}]` : ""} #${i + 1}`;
+      results[side].push(await run(browser, servers[sides[side]].origin, served, label, SYNC[side]));
     }
   }
 

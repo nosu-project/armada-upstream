@@ -31,18 +31,20 @@ const h = vi.hoisted(() => {
     published: [] as Array<{ url: string; wrap: NostrEvent }>,
     /** A relay's refusal, by URL; absent relays accept. */
     refuse: new Map<string, string>(),
+    /** Our own relays take nothing. */
+    offline: false,
     /** NIP-13 bits a relay refuses a wrap without. */
     needPow: new Map<string, number>(),
     /** What a relay's NIP-11 document says when asked, and what a stored one says. */
     askedFloors: new Map<string, number>(),
     storedFloors: new Map<string, number>(),
     /** The inbox lookup, swapped per test. */
-    lookup: (async () => new Map()) as (opts?: { fresh?: boolean }) => Promise<ReadonlyMap<string, PeerInbox>>,
+    lookup: (async () => new Map()) as (opts?: { fresh?: boolean; forSend?: boolean }) => Promise<ReadonlyMap<string, PeerInbox>>,
   };
   // Stable, like the hook's own `resolve`, which reads the current lookup when called.
   const inboxes = {
     byPeer: new Map<string, PeerInbox>(),
-    resolve: (opts?: { fresh?: boolean }) => state.lookup(opts),
+    resolve: (opts?: { fresh?: boolean; forSend?: boolean }) => state.lookup(opts),
   };
   return Object.assign(state, { inboxes });
 });
@@ -61,7 +63,11 @@ vi.mock("@nostrify/react", () => ({
         },
       }),
       // The sender's own copy.
-      group: () => ({ event: async () => undefined }),
+      group: () => ({
+        event: async () => {
+          if (h.offline) throw new Error("no relay");
+        },
+      }),
     },
   }),
 }));
@@ -185,6 +191,7 @@ beforeEach(() => {
   h.written = [];
   h.published = [];
   h.refuse = new Map();
+  h.offline = false;
   h.needPow = new Map();
   h.askedFloors = new Map();
   h.storedFloors = new Map();
@@ -210,8 +217,22 @@ describe("NIP-17 inbox delivery", () => {
     expect(h.published).toEqual([]);
 
     await act(async () => finishLookup(inboxAt(INBOX)));
-    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX, OWN]));
+    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX]));
     expect(h.published[0].wrap.tags).toContainEqual(["p", h.peer]);
+  });
+
+  it("reads a stranger's own relays for their inbox before sending, rather than keeping the message on ours", async () => {
+    // Their list isn't on the sender's relays; it is on the relays they named, which only a
+    // send-time lookup reads.
+    h.lookup = async (opts) => opts?.forSend
+      ? inboxAt(INBOX)
+      : new Map([[h.peer, { relays: [], confirmed: true, unasked: ["wss://their-outbox.example"] }]]);
+    const { result } = await renderThread();
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX]));
   });
 
   it("marks a sent message whose recipient's inbox refused it, with the relay's reason", async () => {
@@ -224,7 +245,7 @@ describe("NIP-17 inbox delivery", () => {
     const id = await sentMessageId();
 
     await waitFor(() => expect(result.current.inboxMissFor(id)).toBeDefined());
-    // Stored on the sender's relay, so not a failed send.
+    // The sender's own copy is stored, so not a failed send.
     expect(result.current.sendStatusFor(id)).toBeUndefined();
     expect(result.current.inboxMissFor(id)).toEqual({
       rumorIds: [id],
@@ -253,6 +274,48 @@ describe("NIP-17 inbox delivery", () => {
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
 
     expect(result.current.inboxMissFor(id)).toBeUndefined();
+  });
+
+  it("sends a message to someone with no inbox to the relays they read, and ours", async () => {
+    const THEIRS = "wss://they-read.test";
+    const none = new Map([[h.peer, { relays: [], confirmed: true, fallback: [THEIRS] }]]);
+    h.inboxes.byPeer = none;
+    h.lookup = async () => none;
+    const { result } = await renderThread();
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([OWN, THEIRS].sort()));
+  });
+
+  it("fails a send nothing took a copy of", async () => {
+    h.offline = true;
+    h.refuse.set(INBOX, "blocked: members only");
+    const { result } = await renderThread();
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+    await waitFor(() => expect(result.current.messages).toHaveLength(1));
+    const [{ rumorId }] = result.current.messages;
+    await waitFor(() => expect(result.current.sendStatusFor(rumorId)).toBe("failed"));
+  });
+
+  it("finishes the inbox lookup once when the user starts writing", async () => {
+    const lookups: unknown[] = [];
+    h.lookup = async (opts) => {
+      lookups.push(opts);
+      return inboxAt(INBOX);
+    };
+    const { result } = await renderThread();
+    expect(lookups).toEqual([]);
+
+    await act(async () => {
+      result.current.lookUpInboxes();
+      result.current.lookUpInboxes();
+    });
+    expect(lookups).toEqual([{ forSend: true }]);
   });
 
   it("marks a message when no inbox list could be found for sure", async () => {
@@ -289,7 +352,7 @@ describe("NIP-17 inbox delivery", () => {
     expect(getPow(second.id)).toBeGreaterThanOrEqual(8);
     // A fresh wrap of the same seal: only the inbox needed it.
     expect(second.id).not.toBe(first.id);
-    expect(h.published.filter(({ url }) => url === OWN)).toHaveLength(1);
+    expect(h.published.some(({ url }) => url === OWN)).toBe(false);
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
 
     expect(result.current.inboxMissFor(id)).toBeUndefined();
@@ -305,7 +368,7 @@ describe("NIP-17 inbox delivery", () => {
     });
     await sentMessageId();
 
-    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX, OWN]));
+    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX]));
     expect(powTarget(h.published[0].wrap)).toBe(8);
   });
 
@@ -332,7 +395,7 @@ describe("NIP-17 inbox delivery", () => {
     });
     const id = await sentMessageId();
 
-    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX, OWN]));
+    await waitFor(() => expect(h.published.map(({ url }) => url).sort()).toEqual([INBOX]));
     expect(result.current.inboxMissFor(id)).toBeUndefined();
   });
 
@@ -358,7 +421,6 @@ describe("NIP-17 inbox delivery", () => {
     await waitFor(() => expect(result.current.inboxMissFor(id)).toBeUndefined());
 
     expect(lookups).toEqual([true]);
-    // Our own relays hold the first copy.
     expect(h.published.map(({ url }) => url)).toEqual([NEW_INBOX]);
     expect(h.published[0].wrap.tags).toContainEqual(["p", h.peer]);
   });

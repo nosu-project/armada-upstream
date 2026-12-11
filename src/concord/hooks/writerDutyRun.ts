@@ -11,7 +11,7 @@ import { readAccessPlanes } from "@/concord/hooks/useChannelAccess";
 import { citationFor, publishEdition, withControlWrite } from "@/concord/hooks/useControlPlane";
 import type { OpenedChat } from "@/concord/lib/chat";
 import type { FoldedControl } from "@/concord/lib/control";
-import { accessPlane, buildAccessDeliveries, parseDelivery } from "@/concord/lib/delivery";
+import { accessPlane, buildAccessDeliveries, parseDelivery, type ParsedDelivery } from "@/concord/lib/delivery";
 import { bytesToHex, certifierScope, hex32, writerScope } from "@/concord/lib/derive";
 import { kickedSpanFrom, type GuestbookHistory } from "@/concord/lib/guestbook";
 import { KIND_SEAL_ENCRYPTED } from "@/concord/lib/kinds";
@@ -34,15 +34,17 @@ import {
   writerDutyMayAct,
   type Act,
   type Lane,
+  type WriterDutyInput,
 } from "@/concord/lib/writerDuty";
 import { locksChannel, rightsCover, rightsOf, type Rights } from "@/concord/lib/writerRights";
 import { buildMint, certify, entryTime, ledgerEdition, stopFits } from "@/concord/lib/writerMint";
-import { certifierOf, currentWriterOf, ledgerRestricted, ledgerToJson, sealTarget, stopped, writerStart, type Ledger } from "@/concord/lib/writers";
+import { certifierOf, currentWriterOf, ledgerRestricted, ledgerToJson, sealTarget, stopped, writerStart, withCertsVerified, type Ledger } from "@/concord/lib/writers";
 import { channelsView } from "@/concord/lib/community";
 import { sealHistory } from "@/concord/hooks/sealHistory";
 import type { NostrRumor } from "@/lib/nostrRumor";
 import { clockNowMs } from "@/lib/relayClock";
 import { logSync } from "@/lib/syncLog";
+import { ecVerifyBatch } from "@/lib/verifyPool";
 import { syncHalted } from "@/sync/syncManager";
 
 type DutyUser = { pubkey: string; signer: Parameters<typeof sealRumor>[3] & { nip44?: { encrypt(pk: string, plain: string): Promise<string> } } };
@@ -186,7 +188,12 @@ async function dutyFor(
   // Nothing to plan, so nothing to read: the read is every relay's whole plane.
   if (!writerDutyMayAct(folded, me, certifying !== undefined)) return;
   const planes = await readAccessPlanes(env.nostr, community, [ch], env.signal, { me: env.user.pubkey });
-  const deliveries = planes.flatMap((p) => parseDelivery(p.opened) ?? []);
+  const deep = new Set<ParsedDelivery>();
+  const deliveries = planes.flatMap((p) => {
+    const d = parseDelivery(p.opened);
+    if (d && p.deep) deep.add(d);
+    return d ? [d] : [];
+  });
   const live = heldLiveSecret(community.idHex, ledger);
   const posters = postersOf(folded, members, ch);
   const mayManage = me === folded.ownerHex || posters.vouchesAsManager(me);
@@ -199,7 +206,7 @@ async function dutyFor(
   };
   const sentKey = (set: Set<string>, epoch: number) => (p: string) => set.has(`${community.idHex}:${ch}:${epoch}:${p}`);
   const epoch = current?.epoch ?? 0;
-  const plan = planWriterDuty({
+  const input: WriterDutyInput = {
     control: folded,
     communityId: community.id,
     rootEpoch: Number(community.rootEpoch),
@@ -208,6 +215,7 @@ async function dutyFor(
     members,
     candidates,
     deliveries,
+    reaches: (d) => !deep.has(d),
     holdsLive: live !== undefined,
     holdsCertifier: certifying !== undefined,
     postableSince: postableSince(community.idHex, ch, keyless, nowMs),
@@ -217,7 +225,9 @@ async function dutyFor(
     due,
     sentWriter: new Set(candidates.filter(sentKey(sentWriter, epoch))),
     sentCertifier: new Set(candidates.filter(sentKey(sentCertifier, epoch))),
-  });
+  };
+  const plan = await withCertsVerified((check) => planWriterDuty(input, check), ecVerifyBatch);
+  if (mustStop(env)) return;
   const encrypt = (pk: string, plain: string) => env.user.signer.nip44!.encrypt(pk, plain);
   const handOver = async (h: { epoch: number; recipients: string[] }) => {
     if (!certifying || !ledger) return;

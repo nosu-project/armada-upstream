@@ -193,14 +193,13 @@ export function useDmAppSync(
 
       const myRelays = effectiveDmRelays(config);
       // Waits out a lookup still running, which would leave the signal on our relays alone.
-      const inboxes = await resolveInboxes();
+      const inboxes = await resolveInboxes({ forSend: true });
       await Promise.allSettled(
         recipients.map(async (recipient) => {
           const seal = await sealDmRumor(rumor, recipient, signer);
           const wrap = await wrapDmSeal(seal, recipient);
-          const targets = [
-            ...new Set([...(inboxes.get(recipient)?.relays ?? []), ...myRelays]),
-          ];
+          const inbox = inboxes.get(recipient)?.relays ?? [];
+          const targets = inbox.length > 0 ? inbox : myRelays;
           return Promise.allSettled(
             targets.map((url) =>
               nostr.relay(url).event(wrap, { signal: AbortSignal.timeout(8000) }),
