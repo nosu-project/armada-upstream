@@ -16,19 +16,19 @@ import { useCommunityEntry, useUpdateCommunityList } from "@/concord/hooks/useCo
 import { useControlFold } from "@/concord/hooks/useControlPlane";
 import { accessDeliveryAdmits, accessKeyRefuted, accessPlane, compactDeliveryFor, parseDelivery } from "@/concord/lib/delivery";
 import { bytesToHex, hex32, type GroupKey } from "@/concord/lib/derive";
-import { KIND_WRAP } from "@/concord/lib/kinds";
-import { base64ToBytes, decodeWrappedKey, myLocator } from "@/concord/lib/rekey";
+import { KIND_REKEY, KIND_WRAP } from "@/concord/lib/kinds";
+import { base64ToBytes, decodeWrappedKey, myLocator, parseRekeyBlobs, uniqueTag } from "@/concord/lib/rekey";
 import { isEntitled, readsHistory } from "@/concord/lib/channelAccess";
 import { channelPermissions, Permissions } from "@/concord/lib/roles";
 import type { FoldedControl } from "@/concord/lib/control";
-import { adoptHistoryDeliveries, heldHistoryViews, historyViewsGeneration, historyViewsReady, parseHistoryDelivery, subscribeHistoryViews } from "@/concord/lib/history";
+import { adoptHistoryDeliveries, heldHistoryViews, historyViewsGeneration, historyLocator, historyViewsReady, parseHistoryDelivery, subscribeHistoryViews } from "@/concord/lib/history";
 import { sweepControl, whenAuthSettled } from "@/concord/lib/planeSync";
 import { registerStreamKeys } from "@/concord/lib/streamAuth";
 import { peekPendingWraps } from "@/concord/lib/rumorStore";
 import { openWrap, openWrapsBatched, type OpenedEvent, type OpenedWireEvent } from "@/concord/lib/stream";
 import { idIsHash, verifyEventsOnce } from "@/lib/verifyCache";
 import { getArmadaDB } from "@/lib/db/armadaDB";
-import { relayListsNip } from "@/hooks/useRelayInfo";
+import { fetchRelayInfoDoc, relayInfoCache, relayListsNip } from "@/hooks/useRelayInfo";
 import { relayFrameAt } from "@/lib/relayActivity";
 import { isHotAuthor } from "@/lib/hotAuthors";
 import { ecDecryptBatch, ecVerifyBatch } from "@/lib/verifyPool";
@@ -75,7 +75,18 @@ export const ACCESS_QUORUM_GRACE_MS = PLANE_PAGE_TIMEOUT_MS + 5_000;
  */
 const ACCESS_FULL_READ_MS = 6 * 60 * 60_000;
 const ACCESS_OVERLAP_SECS = 3600;
-const planeReads = new Map<string, { fullAt: number; readAt: number; wraps: Map<string, HeldWrap>; stored?: PersistedRead }>();
+/**
+ * `floor`: 0 for a read to the plane's end; for one the page cap cut short, the second it is
+ * complete down to. What lies below it is unread, so absence there says nothing.
+ */
+interface PlaneRead {
+  fullAt: number;
+  readAt: number;
+  wraps: Map<string, HeldWrap>;
+  floor: number;
+  stored?: PersistedRead;
+}
+const planeReads = new Map<string, PlaneRead>();
 
 /**
  * Plane reads outlive the page, since a wrap never changes: each relay's read of a plane
@@ -86,6 +97,13 @@ const planeReads = new Map<string, { fullAt: number; readAt: number; wraps: Map<
  */
 const PLANE_WRAP_KV = "c2pw:";
 const PLANE_READ_KV = "c2pr:";
+/**
+ * A read's times and floor, moved since its record was stored (`c2pt:<me>:<pk>:<url>`): the
+ * record names every wrap (~29 KB on a busy plane), and most reads find nothing new.
+ */
+const PLANE_TIMES_KV = "c2pt:";
+/** `n`: the length of the record's `ids`, so times kept for another record are never taken for this one's. */
+type ReadTimes = Pick<PersistedRead, "f" | "r" | "c"> & { n: number };
 /** A stored opening, and its wrap's `created_at` (absent in ones stored before it was kept). */
 interface StoredOpening {
   o: OpenedEvent | null;
@@ -103,6 +121,8 @@ interface PersistedRead {
   ids: string;
   u?: number;
   p?: number;
+  /** {@link PlaneRead}'s `floor`; absent in records from before it was kept. */
+  c?: number;
 }
 const ID_PREFIX = 16;
 /** A record is written again for `readAt` alone once it has moved this far: an older one only widens the next delta. */
@@ -176,10 +196,15 @@ function slimRead(key: string, me: string | undefined): void {
 async function settlePlaneRead(key: string, plane: GroupKey, me: string): Promise<void> {
   const read = planeReads.get(key);
   if (!read) return;
-  const whole = [...read.wraps.values()].filter((w): w is NostrEvent => !isSlim(w));
-  if (whole.length > 0) await openPlaneWraps(whole.map((wrap) => ({ wrap, at: { plane } })), me).catch(() => undefined);
-  slimRead(key, me);
-  persistPlaneReads(me, [key]);
+  const release = holdPlanes([planeOf(key)]);
+  try {
+    const whole = [...read.wraps.values()].filter((w): w is NostrEvent => !isSlim(w));
+    if (whole.length > 0) await openPlaneWraps(whole.map((wrap) => ({ wrap, at: { plane } })), me).catch(() => undefined);
+    slimRead(key, me);
+    persistPlaneReads(me, [key]);
+  } finally {
+    release();
+  }
 }
 /**
  * Whole wraps {@link planeReads} holds across every plane (ciphertext, up to ~28 KB
@@ -187,9 +212,9 @@ async function settlePlaneRead(key: string, plane: GroupKey, me: string): Promis
  */
 export const PLANE_READS_MAX_WRAPS = 4096;
 /**
- * Entries held in all, slim ones included (~150 B each). A plane dropped here is read
- * WHOLE again, every page off every relay, on each hook's next refetch: a cap a busy
- * community passes turns every minute's re-read into a full download.
+ * Entries held in all, slim ones included (~150 B each). A read dropped here is loaded
+ * from the store again by the plane's next read; one never stored is read WHOLE, every
+ * page, so the cap stays above what a busy account holds.
  */
 export const PLANE_READS_MAX_HELD = 131_072;
 
@@ -197,6 +222,13 @@ function wholeIn(read: { wraps: Map<string, HeldWrap> }): number {
   let whole = 0;
   for (const wrap of read.wraps.values()) if (!isSlim(wrap)) whole++;
   return whole;
+}
+
+/** Drop a read from memory; the plane's next read takes it from the store again ({@link hydratePlanes}). */
+function dropPlaneRead(key: string): void {
+  planeReads.delete(key);
+  const pk = planeOf(key);
+  for (const at of hydratedPlanes.keys()) if (planeOf(at) === pk) hydratedPlanes.delete(at);
 }
 
 /**
@@ -208,7 +240,7 @@ function prunePlaneReads(now: number, keep: ReadonlySet<string>): void {
   let held = 0;
   let whole = 0;
   for (const [key, read] of planeReads) {
-    if (!keep.has(key) && now - read.fullAt >= ACCESS_FULL_READ_MS) planeReads.delete(key);
+    if (!keep.has(key) && now - read.fullAt >= ACCESS_FULL_READ_MS) dropPlaneRead(key);
     else {
       held += read.wraps.size;
       whole += wholeIn(read);
@@ -221,7 +253,7 @@ function prunePlaneReads(now: number, keep: ReadonlySet<string>): void {
   for (const [key, read] of planeReads) {
     if (held <= PLANE_READS_MAX_HELD && whole <= PLANE_READS_MAX_WRAPS) break;
     if (key === last || (keep.has(key) && whole <= PLANE_READS_MAX_WRAPS)) continue;
-    planeReads.delete(key);
+    dropPlaneRead(key);
     held -= read.wraps.size;
     whole -= wholeIn(read);
   }
@@ -247,7 +279,71 @@ export function planeReadsHeld(): { planes: number; wraps: number; whole: number
  * plane uses and which is most of an opening. Holds plaintext: cleared on logout.
  */
 const openedPlaneWraps = new Map<string, PlaneOpening>();
-const OPENED_PLANE_WRAPS_MAX = 32_768;
+/**
+ * Chars of openings held once no read uses them. Past it whole planes go, least recently
+ * read first, and come back from the store: dropping single openings left every plane
+ * missing one to be fetched whole again and written back, which pushed out the next
+ * plane's, for as long as the app ran.
+ */
+const OPENINGS_BUDGET = 48_000_000;
+let openingsBudget = OPENINGS_BUDGET;
+/** Openings held in all, in-use planes included: only a flood reaches it. */
+const OPENED_PLANE_WRAPS_MAX = 131_072;
+let openedChars = 0;
+/** Planes being read, by how many reads: their openings stay. */
+const planesInUse = new Map<string, number>();
+/** Planes with openings held, least recently read first. */
+const planesByUse = new Set<string>();
+
+/** Test seam: the chars of openings held past their reads. */
+export function _configureOpeningsBudgetForTests(chars = OPENINGS_BUDGET): void {
+  openingsBudget = chars;
+}
+
+/** Keep `pks`' openings until the returned release. */
+function holdPlanes(pks: readonly string[]): () => void {
+  for (const pk of pks) {
+    planesInUse.set(pk, (planesInUse.get(pk) ?? 0) + 1);
+    planesByUse.delete(pk);
+    planesByUse.add(pk);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    for (const pk of pks) {
+      const left = (planesInUse.get(pk) ?? 1) - 1;
+      if (left > 0) planesInUse.set(pk, left);
+      else planesInUse.delete(pk);
+    }
+    trimOpenings();
+  };
+}
+
+/**
+ * Drop the least recently read planes past the budget, openings and reads together, so
+ * the next read of one loads both from the store ({@link hydratePlanes}) and asks the
+ * relays only for what arrived since.
+ */
+function trimOpenings(): void {
+  if (openedChars <= openingsBudget) return;
+  const held = new Map<string, number>();
+  for (const hit of openedPlaneWraps.values()) held.set(hit.pk, (held.get(hit.pk) ?? 0) + hit.size);
+  const drop = new Set<string>();
+  let chars = openedChars;
+  for (const pk of planesByUse) {
+    if (chars <= openingsBudget) break;
+    if (planesInUse.has(pk)) continue;
+    drop.add(pk);
+    chars -= held.get(pk) ?? 0;
+  }
+  if (drop.size === 0) return;
+  for (const [id, hit] of openedPlaneWraps) if (drop.has(hit.pk)) forgetOpening(id, hit);
+  for (const map of [planeReads, planeWalks, memberWalks, hydratedPlanes, historyHeld]) {
+    for (const key of map.keys()) if (drop.has(planeOf(key))) map.delete(key);
+  }
+  for (const pk of drop) planesByUse.delete(pk);
+}
 
 /** A memoized opening; `at` is its wrap's `created_at`, which places a slim wrap on its plane ({@link PlaneOpened}'s `deep`). */
 interface PlaneOpening {
@@ -256,15 +352,64 @@ interface PlaneOpening {
   for?: string;
   stored?: boolean;
   at?: number;
+  /** Its chars, as {@link openingsBudget} counts them. */
+  size: number;
+}
+
+function openingSize(opened: OpenedEvent | null): number {
+  if (!opened) return 200;
+  let size = 400 + opened.content.length;
+  for (const tag of opened.tags) for (const part of tag) size += part.length;
+  return size;
 }
 
 function storedOpening(hit: PlaneOpening): StoredOpening {
   return { o: hit.opened, ...(hit.at !== undefined ? { a: hit.at } : {}) };
 }
 
-function memoizeOpening(id: string, entry: PlaneOpening): void {
-  if (!openedPlaneWraps.has(id) && openedPlaneWraps.size >= OPENED_PLANE_WRAPS_MAX) openedPlaneWraps.delete(openedPlaneWraps.keys().next().value!);
-  openedPlaneWraps.set(id, entry);
+/**
+ * By `me|pk`: the locators of past-epoch deliveries to others held whole. One sender's
+ * deliveries of an epoch to a member share a locator, and a device that forgot what it had
+ * sent sent it all again at every launch: on one account nine in ten were such repeats.
+ */
+const historyHeld = new Map<string, Set<string>>();
+
+/** Whether `opened` only repeats past-epoch deliveries to others this plane's openings already show. */
+function repeatsHistory(pk: string, opened: OpenedEvent | null, me: string | undefined): boolean {
+  if (!opened || !me || opened.kind !== KIND_REKEY || uniqueTag(opened.tags, "delivery") !== "history") return false;
+  const blobs = parseRekeyBlobs(opened.content);
+  // Compacted for `me`, so a blob with ciphertext is theirs: another copy may open where one didn't.
+  if (!blobs || blobs.some((b) => b.wrapped !== "")) return false;
+  const key = `${me}|${pk}`;
+  let held = historyHeld.get(key);
+  if (!held) historyHeld.set(key, (held = new Set()));
+  const before = held.size;
+  for (const b of blobs) held.add(b.locator.toLowerCase());
+  return held.size === before;
+}
+
+function forgetOpening(id: string, hit: PlaneOpening): void {
+  openedPlaneWraps.delete(id);
+  openedChars -= hit.size;
+}
+
+/** Hold a wrap's opening; a repeat ({@link repeatsHistory}) keeps only its id and time, as one that opens as nothing. */
+function memoizeOpening(id: string, entry: Omit<PlaneOpening, "size">): void {
+  const prior = openedPlaneWraps.get(id);
+  const again = prior !== undefined && prior.for === entry.for && prior.pk === entry.pk;
+  const spent = again ? prior.opened === null : repeatsHistory(entry.pk, entry.opened, entry.for);
+  const opening = spent && entry.opened ? { ...entry, opened: null, at: entry.at ?? entry.opened.createdAt } : entry;
+  if (prior) openedChars -= prior.size;
+  else if (openedPlaneWraps.size >= OPENED_PLANE_WRAPS_MAX) {
+    const [[oldest, hit]] = openedPlaneWraps;
+    forgetOpening(oldest, hit);
+    // What it showed was sent is no longer held.
+    for (const key of historyHeld.keys()) if (planeOf(key) === hit.pk) historyHeld.delete(key);
+  }
+  const size = openingSize(opening.opened);
+  openedPlaneWraps.set(id, { ...opening, size });
+  openedChars += size;
+  planesByUse.add(opening.pk);
 }
 /** Openings under way, by wrap id: a copy arriving meanwhile waits for it. Settled ones are deleted. */
 const openingPlaneWraps = new Map<string, { pk: string; opened: Promise<OpenedEvent | null>; for?: string }>();
@@ -344,6 +489,9 @@ const OPEN_SLICE_MS = 5;
 export function clearAccessPlaneMemory(): void {
   planeReads.clear();
   openedPlaneWraps.clear();
+  openedChars = 0;
+  planesByUse.clear();
+  historyHeld.clear();
   openingPlaneWraps.clear();
   planeReadsInFlight.clear();
   hydratedPlanes.clear();
@@ -387,11 +535,15 @@ async function loadPlanes(me: string, todo: readonly string[]): Promise<void> {
   await Promise.all(todo.map(async (pk) => {
     const wrapsAt = `${PLANE_WRAP_KV}${me}:${pk}:`;
     const readsAt = `${PLANE_READ_KV}${me}:${pk}:`;
-    const [wraps, reads] = await Promise.all([
+    const timesAt = `${PLANE_TIMES_KV}${me}:${pk}:`;
+    const [wraps, reads, times] = await Promise.all([
       kv.list<StoredOpening>({ prefix: wrapsAt }),
       kv.list<PersistedRead>({ prefix: readsAt }),
-    ]).catch(() => [[], []] as const);
+      kv.list<ReadTimes>({ prefix: timesAt }),
+    ]).catch(() => [[], [], []] as const);
     if (generation !== planeGeneration) return;
+    const movedTo = new Map<string, ReadTimes>();
+    for (const { key, value } of times) movedTo.set(key.slice(timesAt.length), value);
     const byPrefix = new Map<string, string>();
     for (const { key, value } of wraps) {
       const id = key.slice(wrapsAt.length);
@@ -403,9 +555,12 @@ async function loadPlanes(me: string, todo: readonly string[]): Promise<void> {
         hit.at ??= at;
       } else if (!hit) memoizeOpening(id, { pk, opened: value?.o ?? null, for: me, stored: true, ...(at !== undefined ? { at } : {}) });
     }
-    for (const { key, value } of reads) {
+    for (const { key, value: record } of reads) {
       const at = `${key.slice(readsAt.length)}|${pk}`;
-      if (planeReads.has(at) || typeof value?.ids !== "string") continue;
+      if (planeReads.has(at) || typeof record?.ids !== "string") continue;
+      // Only times later than the record's are of the same wraps: a record is stored with its own.
+      const moved = movedTo.get(key.slice(readsAt.length));
+      const value: PersistedRead = moved && record.u === undefined && moved.n === record.ids.length && moved.r > record.r ? { ...record, f: moved.f, r: moved.r, c: moved.c } : record;
       const held = new Map<string, HeldWrap>();
       for (let i = 0; i < value.ids.length; i += ID_PREFIX) {
         const id = byPrefix.get(value.ids.slice(i, i + ID_PREFIX));
@@ -415,11 +570,19 @@ async function loadPlanes(me: string, todo: readonly string[]): Promise<void> {
       if (held.size * ID_PREFIX !== value.ids.length) continue;
       if (value.u !== undefined) {
         if (!planeWalks.has(at)) planeWalks.set(at, { readAt: value.r, until: value.u, pages: value.p ?? 0, ids: new Set(held.keys()) });
-      } else planeReads.set(at, { fullAt: value.f, readAt: value.r, wraps: held, stored: value });
+      } else planeReads.set(at, { fullAt: value.f, readAt: value.r, wraps: held, floor: value.c ?? unmarkedFloor(held), stored: value });
     }
   }));
   // Off the boot's reads: only a plane unread for a month is touched.
   if (swept !== me) setTimeout(() => void sweepStalePlanes(me, generation), PLANE_SWEEP_DELAY_MS);
+}
+
+/** The floor of a stored read that kept none: one as large as the page cap may have been cut at its oldest wrap. */
+function unmarkedFloor(wraps: ReadonlyMap<string, HeldWrap>): number {
+  if (wraps.size < PARTIAL_DEPTH) return 0;
+  let oldest = Infinity;
+  for (const id of wraps.keys()) oldest = Math.min(oldest, openedPlaneWraps.get(id)?.at ?? Infinity);
+  return Number.isFinite(oldest) ? oldest : 0;
 }
 
 /**
@@ -441,9 +604,9 @@ function persistPlaneReads(me: string, keys: readonly string[]): void {
       hits.push({ id, hit });
     }
     if (hits.length !== read.wraps.size) continue;
-    const record: PersistedRead = { f: read.fullAt, r: read.readAt, ids: hits.map(({ id }) => id.slice(0, ID_PREFIX)).sort().join("") };
+    const record: PersistedRead = { f: read.fullAt, r: read.readAt, ids: hits.map(({ id }) => id.slice(0, ID_PREFIX)).sort().join(""), c: read.floor };
     const prev = read.stored;
-    if (prev && prev.f === record.f && prev.ids === record.ids && record.r - prev.r < PLANE_READ_PERSIST_SECS) continue;
+    if (prev && prev.f === record.f && prev.ids === record.ids && (prev.c ?? record.c) === record.c && record.r - prev.r < PLANE_READ_PERSIST_SECS) continue;
     for (const { id, hit } of hits) {
       if (hit.stored) continue;
       hit.stored = true;
@@ -451,7 +614,10 @@ function persistPlaneReads(me: string, keys: readonly string[]): void {
     }
     read.stored = record;
     const url = key.slice(0, key.lastIndexOf("|"));
-    void kv.set(`${PLANE_READ_KV}${me}:${pk}:${url}`, record).catch(() => {
+    const only: ReadTimes = { f: record.f, r: record.r, c: record.c, n: record.ids.length };
+    const sameWraps = prev?.ids === record.ids && record.r > prev.r;
+    const write = sameWraps ? kv.set(`${PLANE_TIMES_KV}${me}:${pk}:${url}`, only) : kv.set(`${PLANE_READ_KV}${me}:${pk}:${url}`, record);
+    void write.catch(() => {
       if (generation === planeGeneration && read.stored === record) read.stored = prev;
     });
   }
@@ -467,7 +633,13 @@ async function sweepStalePlanes(me: string, generation: number): Promise<void> {
   try {
     const at = `${PLANE_READ_KV}${me}:`;
     const reads = await kv.list<PersistedRead>({ prefix: at });
+    const timesAt = `${PLANE_TIMES_KV}${me}:`;
+    const times = await kv.list<ReadTimes>({ prefix: timesAt });
     const newest = new Map<string, number>();
+    for (const { key, value } of times) {
+      const pk = key.slice(timesAt.length, timesAt.length + 64);
+      newest.set(pk, Math.max(newest.get(pk) ?? 0, value?.r ?? 0));
+    }
     for (const { key, value } of reads) {
       const pk = key.slice(at.length, at.length + 64);
       newest.set(pk, Math.max(newest.get(pk) ?? 0, value?.r ?? 0));
@@ -477,6 +649,7 @@ async function sweepStalePlanes(me: string, generation: number): Promise<void> {
       if (r >= floor || generation !== planeGeneration) continue;
       const drop = [
         ...reads.filter(({ key }) => key.startsWith(`${at}${pk}:`)).map(({ key }) => key),
+        ...times.filter(({ key }) => key.startsWith(`${timesAt}${pk}:`)).map(({ key }) => key),
         ...(await kv.list({ prefix: `${PLANE_WRAP_KV}${me}:${pk}:` })).map(({ key }) => key),
       ];
       await Promise.all(drop.map((key) => kv.delete(key)));
@@ -749,7 +922,7 @@ async function countPlane(nostr: NPool, url: string, pk: string): Promise<number
   }
 }
 
-function recordPlaneRead(key: string, delta: ReturnType<typeof deltaOf>, fresh: Map<string, NostrEvent>, now: number, readAt: number, me: string | undefined): Map<string, HeldWrap> {
+function recordPlaneRead(key: string, delta: Omit<PlaneRead, "stored"> | undefined, fresh: Map<string, NostrEvent>, now: number, readAt: number, me: string | undefined, floor = 0): Map<string, HeldWrap> {
   const wraps = delta?.wraps ?? new Map<string, HeldWrap>();
   const pk = planeOf(key);
   // A wrap already held keeps its object, and so its opening; one opened before is held slim.
@@ -759,7 +932,7 @@ function recordPlaneRead(key: string, delta: ReturnType<typeof deltaOf>, fresh: 
   }
   const stored = planeReads.get(key)?.stored;
   planeReads.delete(key);
-  planeReads.set(key, { fullAt: delta?.fullAt ?? now, readAt, wraps, ...(stored ? { stored } : {}) });
+  planeReads.set(key, { fullAt: delta?.fullAt ?? now, readAt, wraps, floor: Math.max(delta?.floor ?? 0, floor), ...(stored ? { stored } : {}) });
   return wraps;
 }
 
@@ -801,7 +974,10 @@ async function readPlaneNow(nostr: NPool, url: string, pk: string, me: string | 
   const now = Date.now();
   const readAt = nowSecs();
   const delta = deltaOf(key, now, me);
-  if (delta) return [...recordPlaneRead(key, delta, await pagePlane(nostr, url, pk, delta.readAt - ACCESS_OVERLAP_SECS), now, readAt, me).values()];
+  if (delta) {
+    const since = await pagePlane(nostr, url, pk, delta.readAt - ACCESS_OVERLAP_SECS);
+    return [...recordPlaneRead(key, delta, since.wraps, now, readAt, me, since.floor).values()];
+  }
   // A whole read cut off before goes on from where it stopped, after what arrived since it began.
   const walk = me && plane ? planeWalks.get(key) : undefined;
   // Only while every opening it holds is too: a held wrap without one can't be served.
@@ -810,8 +986,8 @@ async function readPlaneNow(nostr: NPool, url: string, pk: string, me: string | 
     const above = await pagePlane(nostr, url, pk, walk.readAt - ACCESS_OVERLAP_SECS);
     const below = await walkPlane(nostr, url, pk, me!, plane!, walk);
     const held = new Map<string, HeldWrap>([...walk.ids].map((id) => [id, { id, pubkey: pk, slim: true }]));
-    const base = { fullAt: walk.readAt * 1000, readAt: walk.readAt, wraps: held };
-    return [...recordPlaneRead(key, base, new Map([...above, ...below]), now, readAt, me).values()];
+    const base = { fullAt: walk.readAt * 1000, readAt: walk.readAt, wraps: held, floor: 0 };
+    return [...recordPlaneRead(key, base, new Map([...above.wraps, ...below.wraps]), now, readAt, me, Math.max(above.floor, below.floor)).values()];
   }
   // Past the whole-read window, a read is renewed by its delta when the relay counts exactly what it
   // would then hold (NIP-45): the whole read only ever found that same set again, at every byte of it.
@@ -819,10 +995,11 @@ async function readPlaneNow(nostr: NPool, url: string, pk: string, me: string | 
   if (stale) {
     const counted = countPlane(nostr, url, pk);
     const fresh = await pagePlane(nostr, url, pk, stale.readAt - ACCESS_OVERLAP_SECS);
-    const held = new Set([...stale.wraps.keys(), ...fresh.keys()]);
-    if ((await counted) === held.size) return [...recordPlaneRead(key, { ...stale, fullAt: now }, fresh, now, readAt, me).values()];
+    const held = new Set([...stale.wraps.keys(), ...fresh.wraps.keys()]);
+    if ((await counted) === held.size) return [...recordPlaneRead(key, { ...stale, fullAt: now, floor: 0 }, fresh.wraps, now, readAt, me).values()];
   }
-  return [...recordPlaneRead(key, undefined, me && plane ? await walkPlane(nostr, url, pk, me, plane) : await pagePlane(nostr, url, pk, undefined), now, readAt, me).values()];
+  const read = me && plane ? await walkPlane(nostr, url, pk, me, plane) : await pagePlane(nostr, url, pk, undefined);
+  return [...recordPlaneRead(key, undefined, read.wraps, now, readAt, me, read.floor).values()];
 }
 
 /**
@@ -830,7 +1007,7 @@ async function readPlaneNow(nostr: NPool, url: string, pk: string, me: string | 
  * stored as a walk as it lands ({@link PersistedRead}): on a phone a plane of large
  * deliveries outlasts a session, and a walk begun again from the top never ended.
  */
-async function walkPlane(nostr: NPool, url: string, pk: string, me: string, plane: GroupKey, from?: PlaneWalk): Promise<Map<string, NostrEvent>> {
+async function walkPlane(nostr: NPool, url: string, pk: string, me: string, plane: GroupKey, from?: PlaneWalk): Promise<PagedWraps> {
   const key = `${url}|${pk}`;
   const walk: PlaneWalk = { readAt: from?.readAt ?? nowSecs(), until: from?.until ?? Infinity, pages: from?.pages ?? 0, ids: new Set(from?.ids) };
   const generation = planeGeneration;
@@ -867,6 +1044,12 @@ async function storeWalk(key: string, walk: PlaneWalk, page: NostrEvent[], plane
   void kv.set(`${PLANE_READ_KV}${me}:${pk}:${key.slice(0, key.lastIndexOf("|"))}`, record).catch(() => undefined);
 }
 
+/** New wraps paged off one relay, and the {@link PlaneRead} floor they reach. */
+interface PagedWraps {
+  wraps: Map<string, NostrEvent>;
+  floor: number;
+}
+
 /**
  * {@link readPlaneNow}'s pages off one relay, from `since` when given; a walk goes on
  * from `from` (its next page's `until`, pages read, and wraps held), and `onPage` hears
@@ -879,7 +1062,7 @@ async function pagePlane(
   since: number | undefined,
   from?: { until: number; pages: number; ids: ReadonlySet<string> },
   onPage?: (page: NostrEvent[], until: number | undefined, pages: number) => Promise<void>,
-): Promise<Map<string, NostrEvent>> {
+): Promise<PagedWraps> {
   const key = `${url}|${pk}`;
   const never = new AbortController().signal;
   const ask = (bounds: { limit: number; until?: number; since?: number }) =>
@@ -900,11 +1083,13 @@ async function pagePlane(
   };
 
   let until = from && Number.isFinite(from.until) ? from.until : undefined;
+  let ended = false;
   for (let page = from?.pages ?? 0; page < ACCESS_PAGES; page++) {
     const got = await ask({ limit: ACCESS_PAGE, ...(until !== undefined ? { until } : {}) });
     const added = take(got);
     if (got.length < ACCESS_PAGE) {
       await onPage?.(added, undefined, page + 1);
+      ended = true;
       break;
     }
     if (added.length === 0 && until !== undefined) {
@@ -916,7 +1101,7 @@ async function pagePlane(
     until = Math.min(...got.map((e) => e.created_at));
     await onPage?.(added, until, page + 1);
   }
-  return fresh;
+  return { wraps: fresh, floor: ended || until === undefined ? 0 : until + 1 };
 }
 
 /**
@@ -1067,7 +1252,7 @@ async function walkPlaneWanted(
     if (ended && generation === planeGeneration) {
       memberWalks.delete(key);
       // A walk gone on from an earlier read holds what that read took, whole since it began.
-      const base = walk ? { fullAt: walkAt * 1000, readAt: walkAt, wraps: new Map(walked.map((w) => [w.id, w])) } : delta;
+      const base = walk ? { fullAt: walkAt * 1000, readAt: walkAt, wraps: new Map(walked.map((w) => [w.id, w])), floor: 0 } : delta;
       const whole = [...recordPlaneRead(key, base, fresh, now, startAt, me).values()];
       if (me && plane) void settlePlaneRead(key, plane, me);
       return whole;
@@ -1103,6 +1288,27 @@ function heldOpenings(relays: readonly string[], pks: Iterable<string>, me: stri
 }
 
 /**
+ * Which past epochs of a Channel `me` has already handed whom, by what this device holds of
+ * its access plane, stored reads included. Only `me`'s own: anyone holding the root can post
+ * one naming a member, which must not keep that member from being sent theirs.
+ */
+export async function historySentBy(community: Community, channelIdHex: string, me: string): Promise<(epoch: bigint, member: string) => boolean> {
+  const { pk } = accessPlane(community, hex32(channelIdHex));
+  const release = holdPlanes([pk]);
+  try {
+    await hydratePlanes(me, [pk]);
+    const sent = new Set<string>();
+    for (const { opened } of heldOpenings(community.relays, [pk], me)) {
+      if (opened.author !== me) continue;
+      for (const b of parseHistoryDelivery(opened, channelIdHex)?.blobs ?? []) sent.add(b.locator.toLowerCase());
+    }
+    return (epoch, member) => sent.has(historyLocator(me, member, channelIdHex, epoch));
+  } finally {
+    release();
+  }
+}
+
+/**
  * How a plane is read off a relay that reconciles (NIP-77), `early-hold` unless a device's
  * `armada:planeSync` names another (the release gate's `--base-sync`/`--head-sync`): `walk` never
  * asks; `vector` syncs what the relay holds that this device lacks and then adopts it, as
@@ -1128,12 +1334,45 @@ export function planeSyncMode(): PlaneSyncMode {
 const unreconciling = new Map<string, { until: number; wait: number }>();
 const NEG_RETRY_MS = 5 * 60_000;
 const NEG_RETRY_MAX_MS = 60 * 60_000;
+/** After no answer or a lost connection, which says nothing of NIP-77; doubling too, for a relay that never answers. */
+const NEG_BLIP_MS = 30_000;
+
+/** How long a relay that failed to reconcile is left alone, `prior` being its last rest with no success since. */
+function negRest(reason: string, prior: number | undefined): number {
+  if (/disabled|unknown|unsupported|not supported|unrecogni[sz]ed/i.test(reason)) return NEG_RETRY_MAX_MS;
+  if (prior !== undefined) return Math.min(prior * 2, NEG_RETRY_MAX_MS);
+  return /no answer|didn't open|connection lost/i.test(reason) ? NEG_BLIP_MS : NEG_RETRY_MS;
+}
 /** A reconciliation refused for a rate limit is asked again this much later, once. */
 const NEG_RATE_RETRY_MS = 2_000;
+/** Reconciliations one relay is asked for at once: relays cap a connection's open sessions, refusing the rest. */
+const NEG_AT_ONCE = 2;
+const negSlots = new Map<string, { running: number; waiting: Array<() => void> }>();
+
+/** A turn to reconcile with `url`; the open Channel's plane goes first. Settles with its release. */
+async function negSlot(url: string, hot: boolean): Promise<() => void> {
+  let slots = negSlots.get(url);
+  if (!slots) negSlots.set(url, (slots = { running: 0, waiting: [] }));
+  const { waiting } = slots;
+  if (slots.running >= NEG_AT_ONCE) await new Promise<void>((go) => void (hot ? waiting.unshift(go) : waiting.push(go)));
+  else slots.running++;
+  return () => {
+    const next = waiting.shift();
+    if (next) next();
+    else if (--slots.running === 0) negSlots.delete(url);
+  };
+}
+
 /** A batch of a plane's wraps one relay is fetching by id. */
 interface PlaneClaim {
   got: Promise<Map<string, NostrEvent>>;
   settled: boolean;
+  /**
+   * Its relay refused the batch or dropped: its wraps are any relay's to take at once. A
+   * member's probe is the newest few, where its key is; left claimed, every other relay
+   * read the rest of the plane before coming back for them.
+   */
+  failed: boolean;
   /**
    * Let go of: none of it in while its relay's socket was silent past {@link WALK_FIRST_MS},
    * a stalled socket (one answering others ahead of it is queued, not stalled). Until it
@@ -1157,7 +1396,7 @@ interface PlaneSyncPass {
   syncing: number;
 }
 const planeFetches = new Map<string, PlaneSyncPass>();
-/** What one pass may fetch of a plane before it is read by pages instead (Vector `BUDGET`). */
+/** The most one pass fetches of a plane, newest first (Vector `BUDGET`, which reads by pages past it). */
 const SYNC_BUDGET = 16_000;
 /** Wraps one fetch by id asks for (Vector `FETCH_BATCH`); the open Channel's stay hot. */
 const SYNC_FETCH_BATCH = 200;
@@ -1185,7 +1424,8 @@ function deviceCopy(pk: string, me: string | undefined): Map<string, { at: numbe
 /**
  * `pk`'s plane off `url` by NIP-77 (Vector `sync_plane`): what the relay holds that this device
  * lacks, fetched by id newest first, each wrap once across relays. `undefined` when the relay
- * can't reconcile or names more than a pass fetches: the caller reads it by pages.
+ * can't reconcile: the caller reads it by pages. What it named and didn't hand over, or a pass
+ * had no room for, is the read's floor ({@link PlaneRead}).
  */
 async function syncPlaneFrom(
   nostr: NPool,
@@ -1198,15 +1438,31 @@ async function syncPlaneFrom(
   plane?: GroupKey,
 ): Promise<HeldWrap[] | undefined> {
   const relay = nostr.relay(url) as { negentropy?: (filter: NostrFilter, items: Iterable<{ id: string; at: number }>, opts?: { idleMs?: number }) => Promise<{ need: string[]; have: string[] }> };
+  const resting = () => {
+    const r = unreconciling.get(url);
+    return r !== undefined && Date.now() < r.until;
+  };
+  if (resting() || typeof relay.negentropy !== "function") return undefined;
+  // Its stored NIP-11 document says, once loaded; without one it is asked, and the document kept for next time.
+  await relayInfoCache.ready();
+  if (relayListsNip(url, 77) === false) return undefined;
+  const release = await negSlot(url, isHotAuthor(pk, 0));
+  // One that waited may find the relay has refused since.
+  if (resting()) {
+    release();
+    return undefined;
+  }
   const refused = unreconciling.get(url);
-  if ((refused && Date.now() < refused.until) || typeof relay.negentropy !== "function" || relayListsNip(url, 77) === false) return undefined;
   const key = `${url}|${pk}`;
   const now = Date.now();
   const startAt = nowSecs();
   const generation = planeGeneration;
   const copy = deviceCopy(pk, me);
   // As a walk asks nothing of a plane nothing is owed on, nor is one reconciled.
-  if (wanted && !wanted()) return [...copy.values()].map((c) => c.wrap);
+  if (wanted && !wanted()) {
+    release();
+    return [...copy.values()].map((c) => c.wrap);
+  }
   const reconcile = relay.negentropy.bind(relay, { kinds: [KIND_WRAP], authors: [pk] }, [...copy].map(([id, { at }]) => ({ id, at })), { idleMs: PLANE_PAGE_TIMEOUT_MS });
   let diff: { need: string[]; have: string[] };
   try {
@@ -1215,23 +1471,28 @@ async function syncPlaneFrom(
     diff = await reconcile().catch(async (err: unknown) => {
       const reason = err instanceof Error ? err.message : String(err);
       if (/\bauth-required:/i.test(reason)) await whenAuthSettled(url, () => [{ pk }]);
-      else if (/\brate-limited:/i.test(reason)) await new Promise((r) => setTimeout(r, NEG_RATE_RETRY_MS));
+      else if (/\brate-limited:|too many/i.test(reason)) await new Promise((r) => setTimeout(r, NEG_RATE_RETRY_MS));
       else throw err;
       return reconcile();
     });
   } catch (err) {
-    const wait = refused ? Math.min(refused.wait * 2, NEG_RETRY_MAX_MS) : NEG_RETRY_MS;
+    const reason = err instanceof Error ? err.message : String(err);
+    const wait = negRest(reason, refused?.wait);
     unreconciling.set(url, { until: Date.now() + wait, wait });
-    logSync("access", `${url}: no NIP-77 (${err instanceof Error ? err.message : String(err)}); planes read by pages for ${Math.round(wait / 60_000)} min`);
+    logSync("access", `${url}: no NIP-77 (${reason}); planes read by pages for ${Math.round(wait / 1000)} s`);
+    if (relayListsNip(url, 77) === undefined) void fetchRelayInfoDoc(url).catch(() => undefined);
     return undefined;
+  } finally {
+    release();
   }
   unreconciling.delete(url);
   // One this device holds under another time is the relay's too: only the times disagree. So is
   // one another relay's sync read since `copy` was taken, which isn't fetched again.
   const held = deviceCopy(pk, me);
   const named = new Set(diff.need);
-  const need = diff.need.filter((id) => !copy.has(id) && !held.has(id)).reverse();
-  if (need.length > SYNC_BUDGET) return undefined;
+  const lacked = diff.need.filter((id) => !copy.has(id) && !held.has(id)).reverse();
+  // The newest first; the next read goes on from what this one holds.
+  const need = lacked.slice(0, SYNC_BUDGET);
   let pass = planeFetches.get(pk);
   if (!pass) planeFetches.set(pk, (pass = { claims: new Map(), adopting: new Set(), taking: new Map(), syncing: 0 }));
   const { claims, adopting, taking } = pass;
@@ -1247,7 +1508,7 @@ async function syncPlaneFrom(
   const elsewhere = new Set<string>();
   const free = (id: string) => {
     const claim = claims.get(id);
-    return !claim || (claim.released && !claim.settled);
+    return !claim || claim.failed || (claim.released && !claim.settled);
   };
   const never = new AbortController().signal;
   let stopped = false;
@@ -1309,10 +1570,11 @@ async function syncPlaneFrom(
           got: queryRelayStrict(nostr, url, { kinds: [KIND_WRAP], authors: [pk], ids: mine, limit: mine.length }, never, () => void (heard = true))
             .then((events) => new Map(events.filter((e) => e.pubkey === pk).map((e) => [e.id, e]))),
           settled: false,
+          failed: false,
           released: false,
           letGo: new Promise<void>((done) => (release = done)),
         };
-        void claim.got.then(() => void (claim.settled = true), () => void (claim.settled = true));
+        void claim.got.then(() => void (claim.settled = true), () => void (claim.settled = claim.failed = true));
         for (const id of mine) claims.set(id, claim);
         const asked = Date.now();
         const stalled = () => {
@@ -1358,6 +1620,19 @@ async function syncPlaneFrom(
           else missed.push(id);
         }
         if (missed.length > 0) for (const e of await queryRelayStrict(nostr, url, { kinds: [KIND_WRAP], authors: [pk], ids: missed, limit: missed.length }, never)) if (e.pubkey === pk) fresh.set(e.id, e);
+        // A relay may answer fewer ids than it was asked: the rest are asked for while any come.
+        for (let absent = need.filter((id) => !fresh.has(id)); absent.length > 0; ) {
+          const before = absent.length;
+          for (let i = 0; i < before; i += batch) {
+            if (!hot) await afterHotWalks();
+            const ids = absent.slice(i, i + batch);
+            const got = (await queryRelayStrict(nostr, url, { kinds: [KIND_WRAP], authors: [pk], ids, limit: ids.length }, never)).filter((e) => e.pubkey === pk && !fresh.has(e.id));
+            for (const e of got) fresh.set(e.id, e);
+            if (early && got.length > 0) await onPage?.(got).catch(() => undefined);
+          }
+          absent = absent.filter((id) => !fresh.has(id));
+          if (absent.length === before) break;
+        }
       }
     } finally {
       if (holding) hotWalkEnded();
@@ -1380,7 +1655,18 @@ async function syncPlaneFrom(
       if (other && !wraps.has(id) && !fresh.has(id)) wraps.set(id, other.wrap);
     }
     memberWalks.delete(key);
-    const whole = [...recordPlaneRead(key, { fullAt: now, readAt: startAt, wraps }, fresh, now, startAt, me).values()];
+    // Named newest first, so the newest one missing is no newer than the last in hand before it.
+    let floor = 0;
+    let last = startAt;
+    for (const id of lacked) {
+      const e = fresh.get(id);
+      if (!e) {
+        floor = last + 1;
+        break;
+      }
+      last = Math.min(last, e.created_at);
+    }
+    const whole = [...recordPlaneRead(key, { fullAt: now, readAt: startAt, wraps, floor: 0 }, fresh, now, startAt, me, floor).values()];
     // Stored as it ends, as a read by pages is, not when its round does.
     if (me && plane) void settlePlaneRead(key, plane, me);
     return whole;
@@ -1436,6 +1722,21 @@ export interface PlaneOpened {
   channelIdHex: string;
   opened: OpenedEvent;
   deep?: true;
+  /**
+   * Set when no relay's read of the plane reached its end: the second the reads are complete
+   * down to. A delivery older than it may exist unseen.
+   */
+  floor?: number;
+}
+
+/** {@link PlaneOpened}'s `floor` of a plane across its relays' reads; 0 when one read it all. */
+function planeFloor(relays: readonly string[], pk: string): number {
+  const reads = relays.flatMap((url) => planeReads.get(`${url}|${pk}`) ?? []);
+  const cut = reads.filter((r) => r.floor > 0);
+  const most = Math.max(0, ...cut.map((r) => r.wraps.size));
+  // A relay that holds little of the plane reaches its end too, which says nothing of the rest.
+  if (cut.length === 0 || reads.some((r) => r.floor === 0 && r.wraps.size >= most)) return 0;
+  return Math.max(...cut.map((r) => r.floor));
 }
 
 /**
@@ -1454,21 +1755,39 @@ export async function readAccessPlanes(
   community: Community,
   channelIds: readonly string[],
   signal: AbortSignal,
-  opts?: {
-    partial?: boolean;
-    /** Awaited when it returns a promise, before a `wanted` read asks for the next page. */
-    onOpened?: (opened: Array<{ channelIdHex: string; opened: OpenedEvent }>) => unknown;
-    /**
-     * With `partial`: whether anything on this Channel's plane is still owed. Planes are
-     * then read a page at a time, the first relay first, and left once nothing is.
-     */
-    wanted?: (channelIdHex: string) => boolean;
-    /**
-     * The account reading: openings are held compacted for it ({@link compactDeliveryFor}),
-     * with only its own ciphertext. Without one they are held whole.
-     */
-    me?: string;
-  },
+  opts?: ReadAccessPlanesOpts,
+): Promise<PlaneOpened[]> {
+  const release = holdPlanes(channelIds.map((id) => accessPlane(community, hex32(id)).pk));
+  try {
+    return await readPlanesHeld(nostr, community, channelIds, signal, opts);
+  } finally {
+    release();
+  }
+}
+
+interface ReadAccessPlanesOpts {
+  partial?: boolean;
+  /** Awaited when it returns a promise, before a `wanted` read asks for the next page. */
+  onOpened?: (opened: Array<{ channelIdHex: string; opened: OpenedEvent }>) => unknown;
+  /**
+   * With `partial`: whether anything on this Channel's plane is still owed. Planes are
+   * then read a page at a time, the first relay first, and left once nothing is.
+   */
+  wanted?: (channelIdHex: string) => boolean;
+  /**
+   * The account reading: openings are held compacted for it ({@link compactDeliveryFor}),
+   * with only its own ciphertext. Without one they are held whole.
+   */
+  me?: string;
+}
+
+/** {@link readAccessPlanes}, its planes' openings held for it. */
+async function readPlanesHeld(
+  nostr: NPool,
+  community: Community,
+  channelIds: readonly string[],
+  signal: AbortSignal,
+  opts?: ReadAccessPlanesOpts,
 ): Promise<PlaneOpened[]> {
   const planes = new Map(channelIds.map((id) => [accessPlane(community, hex32(id)).pk, { id, plane: accessPlane(community, hex32(id)) }]));
   const groups = [...planes.values()].map((p) => p.plane);
@@ -1502,8 +1821,14 @@ export async function readAccessPlanes(
   const wanted = opts?.partial ? opts.wanted : undefined;
   const results = await quorum(
     community.relays.map(async (url, rank) => {
-      await whenAuthSettled(url, () => groups);
-      return readPlanesFrom(nostr, url, [...planes.keys()], signal, onPage, wanted && { rank, wanted: (pk) => wanted(planes.get(pk)!.id) }, me, (pk) => planes.get(pk)?.plane);
+      // Held for this relay too: the round may end on a majority with it still reading.
+      const release = holdPlanes([...planes.keys()]);
+      try {
+        await whenAuthSettled(url, () => groups);
+        return await readPlanesFrom(nostr, url, [...planes.keys()], signal, onPage, wanted && { rank, wanted: (pk) => wanted(planes.get(pk)!.id) }, me, (pk) => planes.get(pk)?.plane);
+      } finally {
+        release();
+      }
     }),
     ACCESS_QUORUM_GRACE_MS,
   );
@@ -1549,10 +1874,12 @@ export async function readAccessPlanes(
     return { o, time, id: at.id };
   });
   const horizons = new Map([...times].map(([id, ts]) => [id, ts.length >= MEMBER_WALK_REACH ? ts.sort((a, b) => b - a)[MEMBER_WALK_REACH - 1] : undefined]));
+  const floors = new Map([...planes].map(([pk, { id }]) => [id, planeFloor(community.relays, pk)]));
   for (const { o, time, id } of placed) {
     if (!o) continue;
+    const floor = floors.get(id);
     const horizon = horizons.get(id);
-    out.push({ channelIdHex: id, opened: { ...o }, ...(time !== undefined && horizon !== undefined && time < horizon ? { deep: true as const } : {}) });
+    out.push({ channelIdHex: id, opened: { ...o }, ...(time !== undefined && horizon !== undefined && time < horizon ? { deep: true as const } : {}), ...(floor ? { floor } : {}) });
   }
   slimPlaneReads(me);
   const keys = community.relays.flatMap((url) => [...planes.keys()].map((pk) => `${url}|${pk}`));
