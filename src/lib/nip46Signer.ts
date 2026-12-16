@@ -38,6 +38,7 @@ import type { Nip46Transport } from "@/lib/nip46Transport";
 import { minePow } from "@/lib/pow";
 import { logSync } from "@/lib/syncLog";
 import { nowSecs } from "@/lib/relayClock";
+import { isDecryptFailureResult, signerCouldNotDecrypt } from "@/lib/signerAnswers";
 
 export interface Nip46SignerOpts {
   transport: Nip46Transport;
@@ -72,8 +73,16 @@ const RESUME_REFRESH_MS = 5_000;
 /** Bulk work that may wait behind anything the user is looking at. */
 const BACKGROUND_METHODS = new Set(["nip04_decrypt", "nip44_decrypt"]);
 
+/** A decrypt the bunker answered as if it worked, but couldn't do (Amber, Aegis). */
+function plaintextOrThrow(plaintext: string, version: "nip04" | "nip44"): string {
+  if (isDecryptFailureResult(plaintext, version)) throw signerCouldNotDecrypt();
+  return plaintext;
+}
+
 /** Thrown when the bunker answered with an explicit error. Never retried. */
-class BunkerResponseError extends Error {}
+class BunkerResponseError extends Error {
+  override name = "BunkerResponseError";
+}
 
 /**
  * Text patterns marking a `sign_psbt` error as missing capability rather than a
@@ -340,23 +349,30 @@ export class Nip46Signer implements NostrSigner, BtcSigner {
     return signed;
   }
 
-  async getRelays(): Promise<Record<string, { read: boolean; write: boolean }>> {
-    const result = await this.cmd("get_relays", []);
-    return JSON.parse(result) as Record<string, { read: boolean; write: boolean }>;
+  /**
+   * NIP-46 `switch_relays`: the relays the signer wants this session on, or
+   * null to keep the current ones. Never `get_relays`: NIP-46 no longer has it,
+   * and signers such as Clave reject it.
+   */
+  async switchRelays(): Promise<string[] | null> {
+    const parsed: unknown = JSON.parse(await this.cmd("switch_relays", []));
+    if (parsed === null) return null;
+    if (!Array.isArray(parsed)) throw new Error("NIP-46 switch_relays returned a malformed relay list");
+    return parsed.filter((url): url is string => typeof url === "string");
   }
 
   readonly nip04 = {
     encrypt: (pubkey: string, plaintext: string): Promise<string> =>
       this.cmd("nip04_encrypt", [pubkey, plaintext]),
-    decrypt: (pubkey: string, ciphertext: string): Promise<string> =>
-      this.cmd("nip04_decrypt", [pubkey, ciphertext]),
+    decrypt: async (pubkey: string, ciphertext: string): Promise<string> =>
+      plaintextOrThrow(await this.cmd("nip04_decrypt", [pubkey, ciphertext]), "nip04"),
   };
 
   readonly nip44 = {
     encrypt: (pubkey: string, plaintext: string): Promise<string> =>
       this.cmd("nip44_encrypt", [pubkey, plaintext]),
-    decrypt: (pubkey: string, ciphertext: string): Promise<string> =>
-      this.cmd("nip44_decrypt", [pubkey, ciphertext]),
+    decrypt: async (pubkey: string, ciphertext: string): Promise<string> =>
+      plaintextOrThrow(await this.cmd("nip44_decrypt", [pubkey, ciphertext]), "nip44"),
   };
 
   /** `connect` handshake used when pairing via a bunker:// URI. */

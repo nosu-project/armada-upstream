@@ -15,7 +15,7 @@
 import { Buffer } from "node:buffer";
 
 import { QueryClient } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CommunityList, CommunityListEntry, JoinMaterial } from "@/concord/lib/communityList";
 import { isLive } from "@/concord/lib/communityList";
@@ -1330,5 +1330,192 @@ describe("replaceUnreadableCommunityList (Settings › Sync, from a confirmed cl
     await expect(replaceUnreadableCommunityList(nostr, saysNo, new QueryClient(), [SELF_RELAY]))
       .rejects.toThrow(/declined/i);
     expect(published).toEqual([]);
+  });
+
+  it("publishes nothing the signer signed as another account", async () => {
+    const { replaceUnreadableCommunityList } = await import("./useCommunityList");
+    const [frag] = fragment({ entries: [entry("aa", "Garbled")], tombstones: [] });
+    heldOnDevice({ entries: [entry("bb", "On this device")], tombstones: [] });
+    const { nostr, published } = fakeNostr([garbled(fragEvent(frag!, 0))]);
+
+    await expect(replaceUnreadableCommunityList(nostr, otherAccount(), new QueryClient(), [SELF_RELAY]))
+      .rejects.toThrow(/different account/i);
+    expect(published).toEqual([]);
+  });
+});
+
+/** A signer that signs as someone else: a provider on another account. */
+function otherAccount(): NUser {
+  return {
+    ...user,
+    signer: {
+      ...user.signer,
+      signEvent: async (template: object) => ({ ...(await user.signer.signEvent(template as never)), pubkey: "cd".repeat(32) }),
+    },
+  } as unknown as NUser;
+}
+
+const emptyFrag = () => fragment({ entries: [], tombstones: [] })[0]!;
+
+describe("a fragment that decrypts but doesn't parse", () => {
+  it("reads as malformed with nothing to put to the signer; one that won't decrypt doesn't", async () => {
+    const { fetchCommunityListFragments } = await import("./useCommunityList");
+    const unparseable = { ...fragEvent(emptyFrag(), 0), content: `enc:{"frags":"1"}` };
+    const { nostr } = fakeNostr([unparseable]);
+    const read = await fetchCommunityListFragments(nostr, user, ["wss://self.example.com"]);
+    expect(read).toMatchObject({ unreadable: true, malformed: true, refused: false, unopened: [] });
+
+    const undecryptable = { ...fragEvent(emptyFrag(), 0), content: "not-our-ciphertext" };
+    const other = await fetchCommunityListFragments(fakeNostr([undecryptable]).nostr, user, ["wss://self.example.com"]);
+    expect(other).toMatchObject({ unreadable: true, malformed: false });
+    expect(other.unopened.map((e) => e.id)).toEqual([undecryptable.id]);
+  });
+
+  it("is carried to the list the rail reads", async () => {
+    const unparseable = { ...fragEvent(emptyFrag(), 0), content: `enc:{"frags":-1}` };
+    const { data } = await runSync([unparseable], { entries: [entry("aa", "Held")], tombstones: [] });
+    expect(data).toMatchObject({ unreadable: true, malformed: true });
+    expect(isLive(data.list, "aa".repeat(32))).toBe(true);
+  });
+});
+
+describe("signCommunityListSnapshot", () => {
+  it("refuses a fragment signed as another account", async () => {
+    const { signCommunityListSnapshot } = await import("./useCommunityList");
+    await expect(signCommunityListSnapshot(otherAccount(), { entries: [entry("aa", "A")], tombstones: [] }, null))
+      .rejects.toThrow(/different account/i);
+  });
+});
+
+describe("signers answering through a browser extension", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const withDecrypt = (decrypt: (pk: string, ciphertext: string) => Promise<string>, method?: string) => ({
+    ...user,
+    method,
+    signer: { ...user.signer, nip44: { ...nip44, decrypt } },
+  }) as unknown as NUser;
+
+  it("reads an extension's own wording for no as a no", async () => {
+    const { fetchCommunityListFragments } = await import("./useCommunityList");
+    const { nostr } = fakeNostr([fragEvent(emptyFrag(), 0)]);
+    const read = await fetchCommunityListFragments(nostr, withDecrypt(async () => { throw new Error("nos2x: denied"); }), ["wss://self.example.com"]);
+    expect(read).toMatchObject({ unreadable: true, refused: true });
+  });
+
+  it.each([
+    ["Amber (NIP-55) rejecting", Object.assign(new Error("Rejected by signer"), { code: "REJECTED" }), true],
+    ["Amber's screen left unanswered", Object.assign(new Error("Signer closed without answering"), { code: "CANCELLED" }), true],
+    ["a bunker that couldn't decrypt it", Object.assign(new Error("invalid MAC"), { name: "BunkerResponseError" }), false],
+  ])("reads %s on the list by what it is", async (_label, error, refused) => {
+    const { fetchCommunityListFragments } = await import("./useCommunityList");
+    const { nostr } = fakeNostr([fragEvent(emptyFrag(), 0)]);
+    const read = await fetchCommunityListFragments(nostr, withDecrypt(async () => { throw error; }), ["wss://self.example.com"]);
+    expect(read).toMatchObject({ unreadable: true, refused });
+  });
+
+  it("re-reads on a timer only for relays, never while the signer gave nothing for a fragment", async () => {
+    const { pollsForRepair } = await import("./useCommunityList");
+    const list = { entries: [], tombstones: [] };
+    expect(pollsForRepair({ event: null, list, repairPending: true })).toBe(true);
+    expect(pollsForRepair({ event: null, list, repairPending: true, refused: true })).toBe(false);
+    // A failure, not a no (a timeout, a bunker away): asking each minute puts up a prompt each minute.
+    expect(pollsForRepair({ event: null, list, repairPending: true, headUnopened: true, unopened: [fragEvent(emptyFrag(), 0)] })).toBe(false);
+    // Only an older edition: held back between reads, so polling isn't what asks it.
+    expect(pollsForRepair({ event: null, list, repairPending: true, unopened: [fragEvent(emptyFrag(), 0)] })).toBe(true);
+    expect(pollsForRepair({ event: null, list, repairPending: false })).toBe(false);
+  });
+
+  /** An extension that encrypts as another account and signs as the login (switched, then back). */
+  function driftingUser(method: string) {
+    // As the login, another account's ciphertext fails NIP-44's MAC check (a real Sidecar says "invalid MAC").
+    const decrypt = vi.fn(async (pk: string, ciphertext: string) => {
+      if (ciphertext.startsWith("other:")) throw new Error("invalid MAC");
+      return nip44.decrypt(pk, ciphertext);
+    });
+    return {
+      decrypt,
+      user: {
+        ...user,
+        method,
+        signer: { ...user.signer, nip44: { encrypt: async (_pk: string, p: string) => `other:${p}`, decrypt } },
+      } as unknown as NUser,
+    };
+  }
+
+  it("doesn't publish a fragment an unpinned extension encrypted as another account", async () => {
+    const { signCommunityListSnapshot } = await import("./useCommunityList");
+    vi.stubGlobal("nostr", { getPublicKey: async () => SELF });
+    const { user: drifting } = driftingUser("extension");
+    await expect(signCommunityListSnapshot(drifting, { entries: [entry("aa", "A")], tombstones: [] }, null))
+      .rejects.toThrow(/encrypted your community list as a different account/);
+  });
+
+  it.each([
+    ["timed out", new DOMException("Your signer extension didn't answer.", "TimeoutError")],
+    ["was switched away", new DOMException("Your signer extension is on a different account", "NotFoundError")],
+    ["was locked (Alby)", new Error("Password is not set")],
+    ["was locked (nostrame)", new Error("Nostrame: vault is locked, please unlock it first")],
+    ["lost its bunker (Bunker46)", new Error("Not connected to signer. Connect in the extension popup.")],
+    ["refused", new Error("nos2x: denied")],
+  ])("reports a read-back the extension %s as that, not as encrypted by another account", async (_label, error) => {
+    const { signCommunityListSnapshot } = await import("./useCommunityList");
+    vi.stubGlobal("nostr", { getPublicKey: async () => SELF });
+    const unanswering = withDecrypt(async () => { throw error; }, "extension");
+    await expect(signCommunityListSnapshot(unanswering, { entries: [entry("aa", "A")], tombstones: [] }, null))
+      .rejects.toBe(error);
+  });
+
+  it.each([
+    ["NIP-44's own error, prefixed by the extension", new Error("nos2x: invalid MAC")],
+    ["a bad padding", new Error("invalid padding")],
+  ])("reports a read-back that ran and failed (%s) as encrypted by another account", async (_label, error) => {
+    const { signCommunityListSnapshot } = await import("./useCommunityList");
+    vi.stubGlobal("nostr", { getPublicKey: async () => SELF });
+    const failing = withDecrypt(async () => { throw error; }, "extension");
+    await expect(signCommunityListSnapshot(failing, { entries: [entry("aa", "A")], tombstones: [] }, null))
+      .rejects.toThrow(/encrypted your community list as a different account/);
+  });
+
+  it("an older edition that won't open doesn't stop repair polling, and isn't asked about again each read", async () => {
+    const { clearRefusedBlobs } = await import("@/concord/lib/blobOnce");
+    const { syncCommunityList, pollsForRepair } = await import("./useCommunityList");
+    clearRefusedBlobs();
+    const frag = fragment({ entries: [entry("aa", "A")], tombstones: [] })[0]!;
+    const junk = { ...fragEvent(frag, 0, 1_721_000_000), content: "encrypted-as-another-account" };
+    const wire = [fragEvent(frag, 0, 1_722_000_000), junk];
+    const decrypt = vi.fn(nip44.decrypt);
+    const reader = withDecrypt(decrypt);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const first = await syncCommunityList(fakeNostr(wire).nostr, reader, queryClient, undefined, ["wss://self.example.com"]);
+    expect(first.unreadable).toBeUndefined();
+    expect(first.unopened?.map((e) => e.id)).toEqual([junk.id]);
+    expect(pollsForRepair({ ...first, repairPending: true })).toBe(true);
+    const asked = decrypt.mock.calls.filter(([, c]) => c === junk.content).length;
+    expect(asked).toBe(1);
+
+    const second = await syncCommunityList(fakeNostr(wire).nostr, reader, queryClient, undefined, ["wss://self.example.com"]);
+    expect(decrypt.mock.calls.filter(([, c]) => c === junk.content).length).toBe(asked);
+    expect(second.unopened?.map((e) => e.id)).toEqual([junk.id]);
+  });
+
+  it("reads a fragment back only for an unpinned extension: not Din's pinned signer, not a key held here", async () => {
+    const { signCommunityListSnapshot } = await import("./useCommunityList");
+    const list = { entries: [entry("aa", "A")], tombstones: [] };
+
+    vi.stubGlobal("nostr", { getPublicKey: async () => SELF, getSigner: async () => ({}) });
+    const din = withDecrypt(vi.fn(nip44.decrypt), "extension");
+    await signCommunityListSnapshot(din, list, null);
+    expect(din.signer.nip44!.decrypt).not.toHaveBeenCalled();
+
+    const nsec = withDecrypt(vi.fn(nip44.decrypt), "nsec");
+    await signCommunityListSnapshot(nsec, list, null);
+    expect(nsec.signer.nip44!.decrypt).not.toHaveBeenCalled();
+
+    vi.stubGlobal("nostr", { getPublicKey: async () => SELF });
+    const nos2x = withDecrypt(vi.fn(nip44.decrypt), "extension");
+    await signCommunityListSnapshot(nos2x, list, null);
+    expect(nos2x.signer.nip44!.decrypt).toHaveBeenCalledTimes(1);
   });
 });

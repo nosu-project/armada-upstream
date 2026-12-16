@@ -2,7 +2,8 @@ import type { NostrEvent, NostrSigner } from '@nostrify/types';
 import { NSecSigner, NBrowserSigner } from '@nostrify/nostrify';
 import { nip44 } from 'nostr-tools';
 
-import { canPinNip07, globalNip07, pinNip07, type Nip07Crypto, type Nip07Provider } from '@/lib/nip07Pin';
+import { t } from '@/i18n/intl';
+import { canPinNip07, differentAccountError, globalNip07, pinNip07, type Nip07Crypto, type Nip07Provider } from '@/lib/nip07Pin';
 
 /** Conversation keys kept per nsec signer, and first sightings remembered. */
 const CONVERSATION_KEYS_MAX = 512;
@@ -79,6 +80,33 @@ export class NSecSignerBtc extends NSecSigner implements BtcSigner {
 }
 
 /**
+ * How long an extension's encrypt or decrypt may go unanswered. Most never time
+ * out a prompt left open (nos2x, Alby, Aka, nostrame, Nostash, Tenna's window…),
+ * and a decrypt that never settles holds every read waiting on it. Long, so a late
+ * answer to a notification (Din) still lands.
+ */
+export const EXTENSION_CRYPTO_TIMEOUT_MS = 5 * 60_000;
+
+function withTimeout<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new DOMException(t({ id: "signer.cryptoTimedOut", defaultMessage: "Your signer extension didn't answer." }), "TimeoutError")),
+      EXTENSION_CRYPTO_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+function timed(crypto: Nip07Crypto | undefined): Nip07Crypto | undefined {
+  if (!crypto) return crypto;
+  return {
+    encrypt: (pubkey, plaintext) => withTimeout(crypto.encrypt(pubkey, plaintext)),
+    decrypt: (pubkey, ciphertext) => withTimeout(crypto.decrypt(pubkey, ciphertext)),
+  };
+}
+
+/**
  * `NBrowserSigner` with NIP-07 `window.nostr.signPsbt()` support. Given the
  * login's `pubkey`, a provider with Din's `getSigner` is pinned to it, so
  * switching the account in Din doesn't switch Armada's; any other provider is
@@ -115,7 +143,12 @@ export class NBrowserSignerBtc extends NBrowserSigner implements BtcSigner {
 
   override async signEvent(event: Parameters<NBrowserSigner['signEvent']>[0]): Promise<NostrEvent> {
     const pinned = this.#pin();
-    if (!pinned) return super.signEvent(event);
+    if (!pinned) {
+      const signed = await super.signEvent(event);
+      // An unpinnable provider signs as whichever account it is on now.
+      if (this.#pubkey && signed.pubkey !== this.#pubkey) throw differentAccountError();
+      return signed;
+    }
     const signed = await (await pinned).signEvent(event) as NostrEvent;
     if (typeof signed !== 'object' || !signed?.id || !signed.pubkey || !signed.sig) {
       throw new Error('Nostr event signing failed: the signer returned no signed event');
@@ -132,11 +165,11 @@ export class NBrowserSignerBtc extends NBrowserSigner implements BtcSigner {
   }
 
   override get nip04(): NostrSigner['nip04'] {
-    return this.#pinnedCrypto('nip04') ?? super.nip04;
+    return timed(this.#pinnedCrypto('nip04') ?? super.nip04);
   }
 
   override get nip44(): NostrSigner['nip44'] {
-    return this.#pinnedCrypto('nip44') ?? super.nip44;
+    return timed(this.#pinnedCrypto('nip44') ?? super.nip44);
   }
 
   #pinnedCrypto(method: 'nip04' | 'nip44'): Nip07Crypto | undefined {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { NBrowserSignerBtc } from "@/lib/bitcoin-signers";
+import { EXTENSION_CRYPTO_TIMEOUT_MS, NBrowserSignerBtc } from "@/lib/bitcoin-signers";
 
 const ALICE = "a".repeat(64);
 const BOB = "b".repeat(64);
@@ -54,6 +54,39 @@ describe("NBrowserSignerBtc pinned to its login's account", () => {
 
     await expect(signer.nip44!.decrypt(BOB, "x")).rejects.toMatchObject({ name: "NotAllowedError" });
     expect(await signer.nip44!.decrypt(BOB, "x")).toBe(`${ALICE}:x`);
+  });
+
+  it("refuses to sign as another account with a provider that has no getSigner, and says to switch back", async () => {
+    vi.stubGlobal("nostr", provider(BOB));
+    const signer = new NBrowserSignerBtc({ pubkey: ALICE });
+    await expect(signer.signEvent({ kind: 1, content: "", tags: [], created_at: 0 }))
+      .rejects.toMatchObject({ name: "NotFoundError", message: expect.stringMatching(/Switch it back/) });
+  });
+
+  it("encrypts without asking the provider's account: Sidecar moves the site to its active account on getPublicKey", async () => {
+    const sidecar = provider(ALICE);
+    vi.stubGlobal("nostr", sidecar);
+    const signer = new NBrowserSignerBtc({ pubkey: ALICE });
+    expect(await signer.nip44!.encrypt(BOB, "x")).toBe(`${ALICE}:x`);
+    expect(await signer.nip44!.decrypt(BOB, "x")).toBe(`${ALICE}:x`);
+    expect(sidecar.getPublicKey).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a provider without getSigner", () => ({ ...provider(ALICE), nip44: { encrypt: vi.fn(), decrypt: vi.fn(() => new Promise<string>(() => {})) } })],
+    ["a pinned provider", () => ({ ...provider(BOB), getSigner: async () => ({ ...provider(ALICE), nip44: { encrypt: vi.fn(), decrypt: vi.fn(() => new Promise<string>(() => {})) } }) })],
+  ])("gives up on a decrypt %s never answers", async (_label, make) => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("nostr", make());
+      const signer = new NBrowserSignerBtc({ pubkey: ALICE });
+      const pending = signer.nip44!.decrypt(BOB, "x");
+      const outcome = expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(EXTENSION_CRYPTO_TIMEOUT_MS);
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("behaves as NBrowserSigner with a provider that has no getSigner", async () => {

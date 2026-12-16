@@ -228,6 +228,16 @@ describe("Nip46Signer", () => {
     expect(pendingSize(signer)).toBe(0);
   });
 
+  it.each([
+    ["Amber's text", "Could not decrypt the message"],
+    ["Aegis's empty answer", ""],
+  ])("throws on a decrypt the bunker answered as done but couldn't do (%s)", async (_label, result) => {
+    const transport = makeFakeTransport();
+    attachBunker(transport, async () => ({ result }));
+    const signer = makeSigner(transport);
+    await expect(signer.nip44.decrypt("aa".repeat(32), "ct")).rejects.toThrow(/couldn't decrypt/);
+  });
+
   it("decrypts legacy NIP-04 responses", async () => {
     const transport = makeFakeTransport();
     attachBunker(transport, async () => ({ result: "pong" }), { legacyNip04: true });
@@ -549,5 +559,34 @@ describe("Nip46Signer", () => {
     const signer = makeSigner(transport);
 
     await expect(signer.signPsbt("70736274ff")).rejects.toThrow(/doesn't support sending Bitcoin/);
+  });
+
+  it("asks for the session's relays with switch_relays, never get_relays", async () => {
+    const transport = makeFakeTransport();
+    const methods: string[] = [];
+    attachBunker(transport, async (req) => {
+      methods.push(req.method);
+      return { result: JSON.stringify(["wss://signer.example", 7]) };
+    });
+    const signer = makeSigner(transport);
+
+    await expect(signer.switchRelays()).resolves.toEqual(["wss://signer.example"]);
+    expect(methods).toEqual(["switch_relays"]);
+  });
+
+  it("reads a null switch_relays answer as keeping the current relays", async () => {
+    const transport = makeFakeTransport();
+    attachBunker(transport, async () => ({ result: "null" }));
+    const signer = makeSigner(transport);
+
+    await expect(signer.switchRelays()).resolves.toBeNull();
+  });
+
+  it("rejects a malformed switch_relays answer", async () => {
+    const transport = makeFakeTransport();
+    attachBunker(transport, async () => ({ result: JSON.stringify({ "wss://r": { read: true, write: true } }) }));
+    const signer = makeSigner(transport);
+
+    await expect(signer.switchRelays()).rejects.toThrow(/malformed/);
   });
 });
