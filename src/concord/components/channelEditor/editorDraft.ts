@@ -1,6 +1,6 @@
 import { nip19 } from "nostr-tools";
 
-import { OVERWRITABLE, Permissions, type OverwriteTarget } from "@/concord/lib/roles";
+import { channelBits, OVERWRITABLE, Permissions, type CommunityRoles, type OverwriteTarget } from "@/concord/lib/roles";
 import type { ChannelView } from "@/concord/lib/types";
 
 export type RuleState = "allow" | "inherit" | "deny";
@@ -87,6 +87,34 @@ function popcount(v: bigint): number {
 /** What a target row says of its rule: whether it can view, and how many other bits it sets. */
 export function summarize(rule: Rule): { view: RuleState; others: number } {
   return { view: ruleState(rule, Permissions.VIEW_CHANNEL), others: popcount((rule.allow | rule.deny) & ~Permissions.VIEW_CHANNEL) };
+}
+
+/** Stands in for a member holding only the Role (or no Role) whose Inherit is shown. */
+const NOBODY = "";
+
+/**
+ * The bits a target holds in the scope with its own rule left out: what "Inherit"
+ * comes to. Resolved by `channelBits`, the CORD-04 §8 resolution itself, over the
+ * rules being edited. A Role's (or `@everyone`'s) is a member holding just it. Each
+ * bit stands alone, so a denied View Channel doesn't clear the rest.
+ */
+export function inheritedBits(
+  roster: CommunityRoles,
+  ownerHex: string | undefined,
+  scopeHex: string,
+  isPrivate: boolean,
+  key: string,
+  keys: readonly string[],
+  ruleFor: (key: string) => Rule,
+): bigint {
+  const overwrites = keys
+    .filter((k) => k !== key)
+    .map((k) => ({ scope: scopeHex, target: targetOf(k), ...ruleFor(k) }));
+  // The editor's own rules, in its own scope: no sync redirects the read elsewhere.
+  const rules: CommunityRoles = { ...roster, overwrites, syncs: {} };
+  const target = targetOf(key);
+  if (target.kind === "member") return channelBits(rules, ownerHex, target.id, scopeHex, isPrivate);
+  return channelBits(rules, ownerHex, NOBODY, scopeHex, isPrivate, target.kind === "role" ? [target.id] : []);
 }
 
 /** A scope as the control fold has it. */

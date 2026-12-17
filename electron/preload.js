@@ -62,6 +62,9 @@ contextBridge.exposeInMainWorld("armadaDesktop", {
   /** Report the current unread/mention count for the tray + OS badge. */
   setBadge: (count) => ipcRenderer.send("armada:set-badge", count),
 
+  /** Hold background call processing until the room disconnects. */
+  setCallActive: (active) => ipcRenderer.send("armada:set-call-active", active === true),
+
   /**
    * Flash the taskbar entry / bounce the dock for a notification that arrived
    * while the window is not focused. The main process drops it when the window
@@ -75,6 +78,13 @@ contextBridge.exposeInMainWorld("armadaDesktop", {
     openNotificationSettings: () => ipcRenderer.invoke("armada:open-notification-settings"),
     clearNotifications: () => ipcRenderer.invoke("armada:clear-notifications"),
   } : {}),
+
+  /**
+   * Restore, show and focus the window, as the tray icon does. A renderer's
+   * `window.focus()` leaves a window that is minimized or hidden to the tray
+   * where it is, so a notification click asks the main process instead.
+   */
+  showWindow: () => ipcRenderer.send("armada:show-window"),
 
   /**
    * Tell the shell the web app actually painted. The shell serves the site it

@@ -62,6 +62,7 @@ import { useIsDesktop } from "@/hooks/useIsDesktop";
 import { useSpeakers } from "@/hooks/useSpeakers";
 import {
   VoiceUserContextMenu,
+  PlaybackVolumeValue,
   VolumeSliderRow,
   type PlaybackVolumeTarget,
 } from "@/components/VoiceUserContextMenu";
@@ -383,7 +384,6 @@ function VolumeMenu({
   const [screenShareVolume, setScreenShareVolume] = useScreenShareVolume(pubkey);
   const volume = target === "screenShare" ? screenShareVolume : userVolume;
   const setVolume = target === "screenShare" ? setScreenShareVolume : setUserVolume;
-  const pct = Math.round(volume * 100);
   const intl = useIntl();
   const name = <DisplayName pubkey={verified ? pubkey : undefined} name={displayName} />;
   return (
@@ -412,7 +412,7 @@ function VolumeMenu({
               name
             )}
           </span>
-          <span className="text-xs text-muted-foreground tabular-nums">{pct}%</span>
+          <PlaybackVolumeValue volume={volume} />
         </div>
         <VolumeSliderRow
           volume={volume}
@@ -2440,11 +2440,14 @@ export function CallStage({
   }, [hasVideoTracks, isDesktop, stageDocked, open]);
   useEffect(() => {
     if (!theater) return;
+    // Captured and claimed, so a page-level Escape (closing the channel) yields to it.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTheater(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      setTheater(false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [theater]);
   useAndroidBack(() => {
     setTheater(false);

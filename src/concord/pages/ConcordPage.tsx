@@ -1,6 +1,6 @@
 import { observedAuthors } from "@/concord/lib/observedAuthors";
 import { useCommunityRumors } from "@/concord/hooks/useCommunityRumors";
-import { AtSign, Ban, CalendarClock, CheckCheck, Copy, Crown, Folder, FolderGit2, GripVertical, Hash, Headphones, KeyRound, Loader2, Lock, LogOut, Megaphone, Gem, MessageSquareText, MessagesSquare, Pause, Pencil, Phone, Pin, Play, Plus, RefreshCw, Rss, Search, Settings, Shield, ShieldAlert, ShieldOff, Tag, Timer, Trash2, UserMinus, UserPlus, X, type LucideIcon } from "lucide-react";
+import { AtSign, Ban, CalendarClock, CheckCheck, Copy, Crown, Folder, FolderGit2, GripVertical, Hash, Headphones, Info, KeyRound, Loader2, Lock, LogOut, Megaphone, Gem, MessageSquareText, MessagesSquare, Pause, Pencil, Phone, Pin, Play, Plus, RefreshCw, Rss, Search, Settings, Shield, ShieldAlert, ShieldOff, Tag, Timer, Trash2, UserMinus, UserPlus, X, type LucideIcon } from "lucide-react";
 import { createRef, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Navigate, useLocation, useNavigationType, useSearchParams } from "react-router-dom";
 
@@ -28,6 +28,7 @@ import { AccountBar } from "@/components/auth/AccountBar";
 import { JoinButton } from "@/components/auth/JoinButton";
 import { MemberList } from "@/components/chat/MemberList";
 import { MentionRosterContext } from "@/components/chat/mentionRoster";
+import { CommunityAboutDialog } from "@/concord/components/CommunityAboutDialog";
 import { CommunityBoosters } from "@/concord/components/CommunityBoosters";
 import { useCommunityDiscoverListings } from "@/concord/hooks/useDiscoverListings";
 import type { RolePickerOption } from "@/components/chat/RolePickerItems";
@@ -57,6 +58,7 @@ import {
 import { useChannelDrag, type ChannelDrop, type ChannelDropSlot } from "@/concord/hooks/useChannelDrag";
 import { isSameDay } from "@/components/chat/dayLabel";
 import { DateSeparator, MessageTimeline, type MessageTimelineHandle } from "@/components/chat/MessageTimeline";
+import { UndividedRowsContext } from "@/components/chat/undividedRows";
 import { ThreadPanelSlot } from "@/components/chat/ThreadPanelSlot";
 import { useThreadPanel } from "@/hooks/useThreadPanel";
 import { useKeyedMemo } from "@/hooks/useKeyedMemo";
@@ -181,7 +183,8 @@ import { useNotifLevels, concordChannelScopeKey } from "@/hooks/useNotifLevels";
 import { concordReadKey, concordThreadReadKey, useReadStateActions, useReadStateSelect } from "@/hooks/useReadState";
 import type { ReadStateMap } from "@/contexts/ReadStateContext";
 import { useIsBlocked } from "@/lib/blocklistStore";
-import { rememberLastChannel, useLastChannels } from "@/lib/lastChannel";
+import { escapeClaimedElsewhere } from "@/lib/escapeClaimed";
+import { lastViewWasAllPane, rememberAllPane, rememberLastChannel, useLastChannels, useRememberLastChannel } from "@/lib/lastChannel";
 import { homeSkippedOf, type HomeLandingState } from "@/lib/railLayout";
 import { usePageCovered } from "@/lib/settingsOverlay";
 import { MuteDropdownItem, MutePanelItems } from "@/components/MuteMenu";
@@ -237,7 +240,7 @@ import { EMPTY_SEARCH_FILTERS, resolveTypedTokens, searchText, type SearchFilter
 import { useConcordThreads, type ConcordThread } from "@/concord/hooks/useConcordThreads";
 import { useTyping, useTypingPublisher } from "@/concord/hooks/useTyping";
 import { resolveVoiceBroker, useVoiceBroker, useVoicePresence } from "@/concord/hooks/useVoice";
-import { peerToPeerAvailable } from "@/concord/hooks/useIrohVoice";
+import { joinPeerToPeer, peerToPeerAvailable } from "@/concord/hooks/useIrohVoice";
 import { communityVoiceRelays } from "@/concord/lib/irohVoice";
 import { communityAvBrokers, connectionOf, voiceRowTransports } from "@/concord/lib/voice";
 import { useRegisterChannelStreamKeys } from "@/concord/hooks/useStreamAuth";
@@ -272,9 +275,6 @@ const paneLoading = (
     <Loader2 className="size-5 animate-spin text-muted-foreground" />
   </div>
 );
-
-/** How long a channel must stay open before it becomes the remembered one. */
-const LAST_CHANNEL_SETTLE_MS = 1500;
 
 /** Stable empty replies array so a thread-less row keeps a constant prop. */
 const EMPTY_REPLIES: ChatMsg[] = [];
@@ -918,6 +918,7 @@ function MentionsView({
   }
 
   return (
+    <UndividedRowsContext.Provider value>
     <div className="flex flex-col py-2 px-2">
       {mentions.map((msg) => {
         const channelIdHex = msg.tags.find((t) => t[0] === "channel")?.[1] ?? "";
@@ -937,6 +938,7 @@ function MentionsView({
         );
       })}
     </div>
+    </UndividedRowsContext.Provider>
   );
 }
 
@@ -1131,6 +1133,7 @@ function ThreadsView({
   }
 
   return (
+    <UndividedRowsContext.Provider value>
     <div className="flex flex-col py-2 px-2">
       {threads.map((t) => {
         const ch = nameByChannel.get(t.channelIdHex);
@@ -1177,6 +1180,7 @@ function ThreadsView({
         );
       })}
     </div>
+    </UndividedRowsContext.Provider>
   );
 }
 
@@ -1273,9 +1277,6 @@ export function ConcordPage() {
   // memoized callbacks, a chain that grew by a link each hop.
   return <ConcordCommunityPage key={communityId} />;
 }
-
-/** Communities last left from the All messages pane, this session. */
-const lastAllPaneCommunities = new Set<string>();
 
 /**
  * A Concord community rehydrated from the Community List and rendered through
@@ -1558,7 +1559,10 @@ function ConcordCommunityPage() {
   const lastChannels = useLastChannels();
   const channelIdHex =
     routeChannelId ??
-    (autoSelectChannel && lastChannelKey ? lastChannels[lastChannelKey] ?? null : null);
+    (autoSelectChannel && lastChannelKey ? lastChannels[lastChannelKey] || null : null);
+  // Closed from the header or Esc (remembered as ""): a bare `/c/<id>` then opens no channel.
+  const channelClosed =
+    autoSelectChannel && !routeChannelId && !routePane && Boolean(lastChannelKey) && lastChannels[lastChannelKey] === "";
   const view: "channel" | Concord2Pane = routePane ?? "channel";
   const managedPane = managedPaneOf(view);
   const [settingsTab, setSettingsTab] = useState<CommunitySettingsTab>("overview");
@@ -1694,14 +1698,14 @@ function ConcordCommunityPage() {
       if (named || !folded) return named;
       return channels[0];
     }
-    if (!folded || !autoSelectChannel) return undefined;
+    if (!folded || !autoSelectChannel || channelClosed) return undefined;
     return pickDefaultChannel(
       channels,
       lastChannels[lastChannelKey],
       (c) => c.idHex,
       (c) => c.name,
     );
-  }, [channels, channelIdHex, folded, autoSelectChannel, lastChannels, lastChannelKey]);
+  }, [channels, channelIdHex, folded, autoSelectChannel, channelClosed, lastChannels, lastChannelKey]);
   // What closing the mobile channel list opens when no channel is selected yet.
   const closeTarget = useMemo(
     () =>
@@ -1746,37 +1750,27 @@ function ConcordCommunityPage() {
   const channelMutedUntil = channelMuteKey ? mutedUntil(channelMuteKey) : undefined;
   const communityMutedUntil = communityMuteKey ? mutedUntil(communityMuteKey) : undefined;
 
-  // Remember the channel once settled (a write re-renders this page). Leaving the
-  // community flushes the pending write.
-  const channelIdToRemember = channel?.idHex;
-  const pendingLastChannel = useRef<((() => void) & { key?: string }) | undefined>(undefined);
-  useEffect(() => {
-    if (!lastChannelKey || !channelIdToRemember) return;
-    if (pendingLastChannel.current && pendingLastChannel.current.key !== lastChannelKey) {
-      pendingLastChannel.current();
-    }
-    const write = () => {
-      pendingLastChannel.current = undefined;
-      rememberLastChannel(lastChannelKey, channelIdToRemember);
-    };
-    pendingLastChannel.current = Object.assign(write, { key: lastChannelKey });
-    const timer = setTimeout(write, LAST_CHANNEL_SETTLE_MS);
-    return () => clearTimeout(timer);
-  }, [channelIdToRemember, lastChannelKey]);
-  useEffect(() => () => pendingLastChannel.current?.(), []);
+  const cancelLastChannelWrite = useRememberLastChannel(lastChannelKey, channel?.idHex);
+  // Desktop only: on mobile the header's Back already reveals the channel list.
+  const closeChannel = useCallback(() => {
+    if (!communityId || !lastChannelKey) return;
+    cancelLastChannelWrite();
+    rememberLastChannel(lastChannelKey, "");
+    navigateTo(chatRoute({ kind: "concord", communityId }));
+  }, [communityId, lastChannelKey, navigateTo, cancelLastChannelWrite]);
 
   // Canonicalize `/c/<id>` to name the resolved default channel, so the URL and
   // copied links are accurate. `replace` so Back doesn't bounce. Pane routes are
   // left alone.
   useEffect(() => {
     if (!communityId) return;
-    if (routePane === "all") lastAllPaneCommunities.add(communityId);
-    else if (routeChannelId || routePane) lastAllPaneCommunities.delete(communityId);
-  }, [communityId, routeChannelId, routePane]);
+    if (routePane === "all") rememberAllPane(lastChannelKey, true);
+    else if (routeChannelId || routePane) rememberAllPane(lastChannelKey, false);
+  }, [communityId, lastChannelKey, routeChannelId, routePane]);
   useEffect(() => {
     if (!communityId || routeChannelId || routePane) return;
     // Left from All messages: a bare `/c/<id>` (the rail) goes back there, not to a channel.
-    if (lastAllPaneCommunities.has(communityId)) {
+    if (lastViewWasAllPane(lastChannelKey)) {
       navigateTo(chatRoute({ kind: "concord", communityId, pane: "all" }), { replace: true });
       return;
     }
@@ -1784,7 +1778,7 @@ function ConcordCommunityPage() {
     navigateTo(chatRoute({ kind: "concord", communityId, channelId: channel.idHex }), {
       replace: true,
     });
-  }, [communityId, routeChannelId, routePane, channel, navigateTo]);
+  }, [communityId, lastChannelKey, routeChannelId, routePane, channel, navigateTo]);
 
   const { setTier, setMemberRoles } = useRoles(community);
   const { rekeyChannel, canRekeyChannel } = useChannelRekey(community);
@@ -2218,6 +2212,11 @@ function ConcordCommunityPage() {
   const { guard: guardVoiceSwitch, dialog: voiceSwitchDialog } = useVoiceSwitchGuard();
   const connectVoice = useCallback(
     async (community: Community, ch: Channel, broker: string | null) => {
+      if (await joinPeerToPeer(voiceRelays)) {
+        // This device chose to call over iroh: no LiveKit server is asked (CORD-07 §8).
+        joinConcordCall({ community, channel: ch, broker: null, peerToPeer: true });
+        return;
+      }
       let resolved = broker;
       if (!resolved) {
         // Broker may be loading or a cached `null`; re-run the rendezvous live.
@@ -2279,6 +2278,7 @@ function ConcordCommunityPage() {
     setCommunityMenuOpen(false);
   }, [communityId]);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [shareDiscoverOpen, setShareDiscoverOpen] = useState(false);
   const [communityDiscoverOpen, setCommunityDiscoverOpen] = useState(false);
@@ -2331,11 +2331,13 @@ function ConcordCommunityPage() {
   // A permalink must show the chat pane, even within the already-open community.
   // Keyed per NAVIGATION (like `useMessagePermalink`), so tapping one notification
   // twice lands twice; the mount seeds rather than fires. Back/forward onto a
-  // channel shows its chat too, or walking history from the list moves nothing on screen.
+  // channel shows its chat too, or walking history from the list moves nothing on screen;
+  // back onto the community root shows its list, as the chat there has no channel.
   const [focusNavKey, setFocusNavKey] = useState(location.key);
   if (focusNavKey !== location.key) {
     setFocusNavKey(location.key);
     if (route?.messageId || (navigationType === "POP" && (routeChannelId || routePane))) setChannelsOpen(false);
+    else if (navigationType === "POP") setChannelsOpen(true);
   }
   // The open channel's route (thread panel, message links, legacy query redirects).
   const channelRoute = useMemo(
@@ -3194,6 +3196,21 @@ function ConcordCommunityPage() {
   const sendFromComposer = useStableCallback((content: string, tags: string[][]) => handleSendRef.current(content, tags));
   const cancelReply = useCallback(() => setReplyTo(undefined), []);
 
+  // Esc closes the open channel, unless something nearer claimed it: an overlay,
+  // a field with text in it, a thread or ticket beside the chat.
+  const canCloseChannel = autoSelectChannel && view === "channel" && Boolean(channel) && !threadRoot && !openTicket && !covered;
+  useEffect(() => {
+    if (!canCloseChannel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (escapeClaimedElsewhere()) return;
+      closeChannel();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canCloseChannel, closeChannel]);
+
   if (!communityId) return <Navigate to="/" replace />;
   // Render NOTHING of the community to a non-member; placed before all of it.
   if (noAccess) {
@@ -3438,6 +3455,12 @@ function ConcordCommunityPage() {
         community ? (
           <SidebarHeaderMenu open={communityMenuOpen} onOpenChange={setCommunityMenuOpen} underBanner={!!folded?.metadata?.banner}>
                 {[
+                {
+                  show: true,
+                  icon: <Info className="size-4" />,
+                  label: intl.formatMessage({ id: "concordPage.communityMenu.about", defaultMessage: "About" }),
+                  onClick: () => setAboutOpen(true),
+                },
                 {
                   show: Object.keys(unreadByChannel).length > 0,
                   icon: <CheckCheck className="size-4" />,
@@ -3836,6 +3859,16 @@ function ConcordCommunityPage() {
           ),
         }}
       >
+        {channelClosed ? (
+          <div className="flex flex-1 items-center justify-center p-8 text-center text-muted-foreground">
+            <div className="flex max-w-sm flex-col items-center gap-3">
+              <MessagesSquare className="size-12 opacity-30" />
+              <p className="text-sm">
+                <FormattedMessage id="concordPage.noChannelOpen" defaultMessage="Select a channel to start chatting" />
+              </p>
+            </div>
+          </div>
+        ) : (<>
           {/* A docked Manage community page is a form: its bar shares the page's column. */}
           <ChatHeader className={managedPane && autoSelectChannel ? FORM_BAR : undefined}>
             {/* Phones: a Manage community section goes back to its list of sections. */}
@@ -3993,6 +4026,15 @@ function ConcordCommunityPage() {
                   )}
                 </DropdownMenuContent>
               </DropdownMenu>
+              {autoSelectChannel && view === "channel" && channel && (
+                <ChatHeaderAction
+                  icon={X}
+                  label={intl.formatMessage({ id: "concordPage.header.closeChannel", defaultMessage: "Close channel" })}
+                  tooltip={intl.formatMessage({ id: "concordPage.header.closeChannelTooltip", defaultMessage: "Close channel (Esc)" })}
+                  className="hidden sidebar:inline-flex"
+                  onClick={closeChannel}
+                />
+              )}
             </ChatHeaderActions>
 
             {view === "channel" && channel && (
@@ -4580,10 +4622,26 @@ function ConcordCommunityPage() {
               </div>
             </div>
           </div>
+        </>)}
       </ChatShell>
 
       {grantReview.dialog}
       {/* Dialogs are built on first open (MountWhenOpened). */}
+      <MountWhenOpened open={aboutOpen}>
+        {community && (
+          <CommunityAboutDialog
+            open={aboutOpen}
+            onOpenChange={setAboutOpen}
+            communityId={community.idHex}
+            name={folded?.metadata?.name?.trim() || community.name}
+            description={folded?.metadata?.description?.trim() ?? ""}
+            icon={folded?.metadata?.icon}
+            banner={folded?.metadata?.banner}
+            owner={folded?.ownerHex}
+            channels={folded?.channels}
+          />
+        )}
+      </MountWhenOpened>
       <MountWhenOpened open={inviteOpen}>
         <InviteDialog community={community} open={inviteOpen} onOpenChange={setInviteOpen} canCreateLink={iAmAdminOrOwner} />
       </MountWhenOpened>

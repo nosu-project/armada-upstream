@@ -6,6 +6,7 @@ import {
   LOCK_BITS,
   NO_RULE,
   editorValues,
+  inheritedBits,
   pendingSteps,
   ruleOf,
   stepKey,
@@ -72,6 +73,8 @@ export interface EditorTarget {
   /** The bits the viewer may set or clear here; none with a `refusal` saying why. */
   reach: bigint;
   refusal?: OverwriteReach["refusal"];
+  /** The bits "Inherit" comes to for this target; unknown before the vsk-13 Roster. */
+  inherits?: bigint;
 }
 
 /** What saving does to who can read the scope, and the steps it takes. */
@@ -250,12 +253,15 @@ export function useChannelEditor(community: Community, scope: EditorScope, ops: 
     Boolean(folded && me && scope.kind === "channel" && !(base.isPrivate && !held.has(scopeHex)) && maySync(folded, me, scopeHex, category));
 
   const targets = useMemo<EditorTarget[]>(
-    () =>
-      targetKeys(base, draft).map((key) => {
+    () => {
+      const keys = targetKeys(base, draft);
+      const ruleFor = (k: string) => ruleOf(base, draft, k);
+      return keys.map((key) => {
         const target = targetOf(key);
         const rule = ruleOf(base, draft, key);
         const reach = reachOf(key);
         const { view, others } = summarize(rule);
+        const inherits = ranked && roster ? inheritedBits(roster, ownerHex, scopeHex, values.isPrivate, key, keys, ruleFor) : undefined;
         const role = target.kind === "role" ? roles.find((r) => r.roleId === target.id) : undefined;
         return {
           key,
@@ -268,9 +274,11 @@ export function useChannelEditor(community: Community, scope: EditorScope, ops: 
           others,
           reach: reach.bits,
           refusal: reach.refusal,
+          inherits,
         };
-      }),
-    [base, draft, roles, values.isPrivate, reachOf],
+      });
+    },
+    [base, draft, roles, values.isPrivate, reachOf, ranked, roster, ownerHex, scopeHex],
   );
 
   const candidates = useMemo(() => {

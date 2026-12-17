@@ -51,6 +51,15 @@ export function getArmadaDB(): ArmadaDB {
 }
 
 /**
+ * Whether the app-wide database lives in a native store (SQLite on Android, iOS and
+ * desktop). Only then is an `armada:` IndexedDB database a leftover nothing reads.
+ * Asked positively: the web's worker store is a NativeArmadaDB too, over IndexedDB.
+ */
+export function armadaDBStoredNatively(): boolean {
+  return hasNativeArmadaDB() || hasElectronArmadaDB();
+}
+
+/**
  * Fix the adapter to IndexedDB, for the Web Push service worker runtime
  * (`src/sw/pushRuntime.ts`), which shares the store with the page. Workers are
  * always the IndexedDB case (no push on Android/iOS/Electron).
