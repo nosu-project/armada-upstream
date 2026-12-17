@@ -146,9 +146,9 @@ export function useCommunityFeed(
   }, [byChannel, moderation, user?.pubkey, mutedPubkeys, communityIdHex, windowSize, memoryRev, floodPolicy, foldSimilar, rulesFor]);
 
   // Full re-scan rather than a per-channel delta patch: the fold needs each
-  // channel's whole window, and this only runs while the pane is open.
+  // channel's whole window. While the pane is closed the query is disabled, so
+  // this only marks it stale and the reopen re-reads; an untouched cache is reused.
   useWireScopes((scopes) => {
-    if (!active) return;
     for (const idHex of channelIds) {
       if (scopes.has(`c2:${idHex}`)) {
         void queryClient.invalidateQueries({ queryKey: ["concord-community-feed", communityIdHex ?? null] });

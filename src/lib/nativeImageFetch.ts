@@ -1,5 +1,7 @@
 import { Capacitor, registerPlugin } from "@capacitor/core";
 
+import { base64ToBytes } from "@/lib/base64";
+
 /** `ImageFetchPlugin.java`: an image's bytes from a host without CORS, under `ImageFetch.java`'s rules. */
 interface ArmadaImageFetchPlugin {
   fetchImage(opts: { url: string; userAgent?: string }): Promise<{ type?: string; data?: string }>;
@@ -18,8 +20,7 @@ export async function fetchNativeImage(url: string): Promise<Blob | null> {
     plugin ??= registerPlugin<ArmadaImageFetchPlugin>("ArmadaImageFetch");
     const out = await plugin.fetchImage({ url, userAgent: navigator.userAgent });
     if (!out.data || !out.type) return null;
-    const bytes = Uint8Array.from(atob(out.data), (c) => c.charCodeAt(0));
-    return new Blob([bytes], { type: out.type });
+    return new Blob([base64ToBytes(out.data)], { type: out.type });
   } catch {
     return null;
   }

@@ -52,9 +52,7 @@ import {
 } from "@/concord/lib/invite";
 import { KIND_INVITE_LIST, KIND_SEAL_ENCRYPTED } from "@/concord/lib/kinds";
 import {
-  base64ToBytes,
   buildRekeyRumors,
-  bytesToBase64,
   decodeWrappedKey,
   encodeWrappedBaseKey,
   encodeWrappedKey,
@@ -64,6 +62,7 @@ import {
   parseRekey,
   type RekeyBlob,
 } from "@/concord/lib/rekey";
+import { base64ToBytes, bytesToBase64 } from "@/lib/base64";
 import { _configureAuthWaitForTests } from "@/concord/lib/planeSync";
 import { openWrap, sealRumor, wrapSeal } from "@/concord/lib/stream";
 import type { CommunityListEntry, JoinMaterial } from "@/concord/lib/communityList";
@@ -71,7 +70,8 @@ import type { Community, PrivateChannelKey } from "@/concord/lib/types";
 import { openChannelSeal, sealChannelMetadata } from "@/concord/lib/channelSeal";
 import { readChannelContent } from "@/concord/lib/control";
 
-import { useChannelRekey, useChannelRekeyWatch, useLinkRefreshWatch, useRefound, useRefoundResume, useRekeyWatch, useRescueStranded } from "./useRekey";
+import { useChannelRekey, useChannelRekeyWatch, useLinkRefreshWatch, useRefound, useRefoundResume, useRekeyStranded, useRekeyWatch, useRescueStranded } from "./useRekey";
+import { useWatchedAddresses } from "@/wire/watched";
 
 import type { NUser } from "@nostrify/react/login";
 
@@ -101,6 +101,7 @@ vi.mock("@/hooks/useCurrentUser", () => ({
 vi.mock("@/concord/hooks/useControlPlane", () => ({
   useControlFold: () => ({ data: h.folded }),
   useDissolved: () => ({ data: h.dissolved }),
+  dissolvedAt: async () => h.dissolved ?? undefined,
   citationFor: () => undefined,
   invalidateControl: () => undefined,
   publishEdition: async (_n: unknown, _c: unknown, _s: unknown, rumor: { content: string; tags: string[][] }) => {
@@ -704,9 +705,18 @@ describe("useRekeyWatch stranded detection", () => {
       h.entry = { community_id: community.idHex, seed: jm, current: jm, added_at: Date.now() } satisfies CommunityListEntry;
 
       const { wrapper } = makeWrapper();
-      const { result } = renderHook(() => useRekeyWatch(community), { wrapper });
+      const { result } = renderHook(() => ({
+        watch: useRekeyWatch(community),
+        // What the page reads: the watcher runs in the background duties.
+        shown: useRekeyStranded(community.idHex),
+        watched: useWatchedAddresses(),
+      }), { wrapper });
 
-      await waitFor(() => expect(result.current.stranded).toBe(true), { timeout: 10_000 });
+      // Heard live without the page: the next epoch's rekey address is on the wire.
+      const next = baseRekeyGroupKey(community.root, community.id, 1n).pk;
+      expect(result.current.watched.some((w) => w.pks.includes(next) && w.relays.includes(RELAY))).toBe(true);
+      await waitFor(() => expect(result.current.watch.stranded).toBe(true), { timeout: 10_000 });
+      expect(result.current.shown).toBe(true);
       // Stranding is NOT exclusion: the entry is never marked excluded/removed.
       expect(h.updateList).not.toHaveBeenCalledWith(expect.objectContaining({ type: "exclude" }));
     },

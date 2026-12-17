@@ -27,6 +27,7 @@ import {
 } from "@/concord/lib/kinds";
 import { decryptNotificationIcon } from "@/concord/lib/image";
 import { writeRumors } from "@/concord/lib/rumorStore";
+import { noteConcordArrivals } from "@/concord/lib/concordArrivals";
 import { hasEveryoneMention } from "@/concord/lib/everyoneMention";
 import { sentDuringMembership } from "@/concord/lib/membershipFloor";
 import { presetIndexedDBArmadaDB } from "@/lib/db/armadaDB";
@@ -549,7 +550,12 @@ async function prepareConcord(
   }
   const { opened, stream } = result;
 
-  // Store it regardless: the timeline has no other copy.
+  // Store it regardless: the timeline has no other copy. A push is a live delivery,
+  // so its arrival is recorded first where the sender's date is off (`concordArrivals.ts`).
+  if (cfg?.self) {
+    const at = Math.floor((Date.now() + (stream.clockOffsetMs ?? 0)) / 1000);
+    await noteConcordArrivals(cfg.self, [opened], at).catch(() => undefined);
+  }
   await writeRumors(stream.communityId, [opened]).catch(() => undefined);
 
   // Future-dated messages are held by the timeline (FUTURE_HOLD_MS); don't announce yet.
@@ -557,6 +563,8 @@ async function prepareConcord(
 
   // Own message from another device (only the decrypted author reveals it).
   if (cfg?.self && opened.author === cfg.self) return DROP;
+  // A blocked author: stored above (the timeline hides it), never announced.
+  if (cfg?.mutedPeers?.includes(opened.author)) return DROP;
 
   // Muted (level `nothing`): stored, never announced — silences a lingering gateway sub.
   // A timed mute leaves the sub in place and is silenced here until it ends.
@@ -684,6 +692,7 @@ async function prepareGroup(
   const groupId = uniqueTag(ev.tags, "h");
   if (!groupId || typeof ev.content !== "string") return undefined;
   if (cfg?.self && ev.pubkey === cfg.self) return DROP; // our own, from another device
+  if (cfg?.mutedPeers?.includes(ev.pubkey)) return DROP; // a blocked author
   const muteKeys = relays.flatMap((relay) => {
     const normalized = normalizeRelayUrl(relay) ?? relay;
     return [`h:${normalized}|${groupId}`, `h:${normalized}`];

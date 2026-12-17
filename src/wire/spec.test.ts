@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { matchFilter, matchFilters } from "nostr-tools";
 
 import { MAX_WRAP_BACKDATE_SECS } from "@/lib/nip17/protocol";
 
-import { GIT_ROOT_FILTER_CHUNK_SIZE, WATCH_REPLAY_LIMIT, buildWireSpec, stampRoundSince } from "./spec";
+import { CONCORD_LATE_REPLAY_LIMIT, GIT_ROOT_FILTER_CHUNK_SIZE, WATCH_REPLAY_LIMIT, buildWireSpec, chatCommunitiesIn, chatReplayProbe, noteChatReplay, replayWasCut, stampRoundSince, type ChatReplay } from "./spec";
 
 import type { GroupKey } from "@/concord/lib/derive";
 import type { Channel } from "@/concord/lib/types";
+import type { NostrFilter } from "@nostrify/nostrify";
 
 const PUBKEY = "f".repeat(64);
 
@@ -167,7 +169,7 @@ describe("buildWireSpec", () => {
     expect(spec.subs.find((s) => s.relay === "wss://c.relay")!.filters).toEqual([{ kinds: [1059], authors: ["acc", "rk1", "rk2"], limit: WATCH_REPLAY_LIMIT }]);
     expect(spec.subs.find((s) => s.relay === "wss://d.relay")!.filters).toEqual([{ kinds: [1059], authors: ["acc"], limit: WATCH_REPLAY_LIMIT }]);
     // A round stamps its `since` and keeps the cap: a flood inside the window comes down once at most.
-    expect(stampRoundSince([{ kinds: [1059], authors: ["acc"], limit: WATCH_REPLAY_LIMIT }], 900, 1_000, false, true)).toEqual([{ kinds: [1059], authors: ["acc"], limit: WATCH_REPLAY_LIMIT, since: 900 }]);
+    expect(stampRoundSince([{ kinds: [1059], authors: ["acc"], limit: WATCH_REPLAY_LIMIT }], 900, 1_000, false, true)[0]).toEqual({ kinds: [1059], authors: ["acc"], limit: WATCH_REPLAY_LIMIT, since: 900 });
   });
 
   it("subscribes to Concord guestbook authors and maps guestbook pk → community", () => {
@@ -347,6 +349,40 @@ describe("stampRoundSince", () => {
     expect(stamped[0].limit).toBeUndefined();
   });
 
+  it("adds one capped late-arrival filter below the cursor for every Concord wrap address", () => {
+    const stamped = stampRoundSince([
+      { kinds: [1059], authors: ["chat2", "chat1"] },
+      { kinds: [1059], authors: ["ctl1"] },
+      { kinds: [1059], authors: ["chat1", "watch1"], limit: WATCH_REPLAY_LIMIT },
+      { kinds: [1059], "#p": [PUBKEY] },
+      { kinds: [9], "#h": ["g1"] },
+    ], SINCE, NOW);
+    expect(stamped).toHaveLength(6);
+    expect(stamped[5]).toEqual({
+      kinds: [1059],
+      authors: ["chat1", "chat2", "ctl1", "watch1"],
+      since: NOW - MAX_WRAP_BACKDATE_SECS - 3600,
+      until: SINCE - 1,
+      limit: CONCORD_LATE_REPLAY_LIMIT,
+    });
+  });
+
+  it("delivers a live Concord wrap that reached the relay after the cursor passed its created_at", () => {
+    // Relays match live events against the whole filter, `since` included.
+    const round = stampRoundSince([{ kinds: [1059], authors: ["pkA1"] }], SINCE, NOW);
+    const late = { id: "e".repeat(64), pubkey: "pkA1", kind: 1059, created_at: SINCE - 120, tags: [], content: "", sig: "" };
+    expect(matchFilter(round[0], late)).toBe(false);
+    expect(matchFilters(round, late)).toBe(true);
+    // Another stream's wrap still doesn't match.
+    expect(matchFilters(round, { ...late, pubkey: "pkB1" })).toBe(false);
+  });
+
+  it("adds no late-arrival filter when the cursor already reaches past the window", () => {
+    const deepCursor = NOW - 6 * 24 * 60 * 60;
+    const stamped = stampRoundSince([{ kinds: [1059], authors: ["pkA1"] }], deepCursor, NOW);
+    expect(stamped).toEqual([{ kinds: [1059], authors: ["pkA1"], since: deepCursor }]);
+  });
+
   it("uses a Git child filter's root timestamp only for its bootstrap round", () => {
     const child = { kinds: [1111], "#E": ["1".repeat(64)], since: 100, limit: 4_000 };
     expect(stampRoundSince([child], 500, NOW, true)[0].since).toBe(100);
@@ -357,5 +393,92 @@ describe("stampRoundSince", () => {
     const deepCursor = NOW - 6 * 24 * 60 * 60; // device off for days
     const stamped = stampRoundSince([{ kinds: [1059], "#p": [PUBKEY] }], deepCursor, NOW);
     expect(stamped[0].since).toBe(deepCursor);
+  });
+});
+
+describe("chatCommunitiesIn", () => {
+  it("names the communities whose chat a relay's filters carry, and nothing else", () => {
+    const spec = {
+      concordByPk: new Map([["pkA", { idHex: "chA" }], ["pkB", { idHex: "chB" }], ["pkC", { idHex: "chC" }]]) as never,
+      concordCommunityByChannel: new Map([["chA", "c1"], ["chB", "c1"], ["chC", "c2"]]),
+    };
+    expect(chatCommunitiesIn([
+      { kinds: [1059], authors: ["pkA", "pkB"] },
+      { kinds: [1059], "#p": [PUBKEY] },
+      { kinds: [1059], authors: ["watched-only"] },
+      { kinds: [9], "#h": ["g1"] },
+    ], spec)).toEqual(new Set(["c1"]));
+    expect(chatCommunitiesIn([{ kinds: [1059], authors: ["pkC", "pkA"] }], spec)).toEqual(new Set(["c1", "c2"]));
+  });
+});
+
+describe("the chat replay truncation probe", () => {
+  const spec = { concordByPk: new Map([["pkA", {}], ["pkB", {}]]) as never };
+  const filters = [
+    { kinds: [1059], authors: ["pkB", "pkA", "control-pk"] },
+    { kinds: [1059], "#p": [PUBKEY] },
+  ];
+  const replayOf = (events: Array<{ id: string; created_at: number }>) => {
+    const seen: ChatReplay = { ids: new Set(), oldest: Infinity, atOldest: 0 };
+    for (const e of events) noteChatReplay(seen, e, 0);
+    return seen;
+  };
+
+  it("finds a cut replay whose round also carried the late-arrival filter", () => {
+    // A relay answering each filter with its newest 100 (its own default): 300 chat
+    // wraps above the cursor, 20 below it that the late-arrival filter replays.
+    const pk = "pkA";
+    const now = 1_800_000_000;
+    const since = now - 3600;
+    let n = 0;
+    const wrap = (created_at: number) =>
+      ({ id: String(n++).padStart(64, "0"), pubkey: pk, kind: 1059, created_at, tags: [], content: "", sig: "" });
+    const stored = [
+      ...Array.from({ length: 300 }, (_, i) => wrap(since + 1 + i * 10)),
+      ...Array.from({ length: 20 }, (_, i) => wrap(since - 600 - i * 60)),
+    ];
+    const answer = (fs: NostrFilter[]) => {
+      const out = new Map<string, (typeof stored)[number]>();
+      for (const f of fs) {
+        stored.filter((e) => matchFilter(f, e)).sort((a, b) => b.created_at - a.created_at)
+          .slice(0, f.limit ?? 100).forEach((e) => out.set(e.id, e));
+      }
+      return [...out.values()];
+    };
+    const roundFilters: NostrFilter[] = [{ kinds: [1059], authors: [pk] }];
+    const sent = stampRoundSince(roundFilters, since, now, false, true);
+    expect(sent).toHaveLength(2);
+    const seen: ChatReplay = { ids: new Set(), oldest: Infinity, atOldest: 0 };
+    for (const e of answer(sent)) noteChatReplay(seen, e, since);
+    expect(seen.oldest).toBeGreaterThanOrEqual(since);
+    const probe = chatReplayProbe(roundFilters, spec, since, seen);
+    expect(replayWasCut(answer(probe), seen)).toBe(true);
+  });
+
+  it("counts no wrap dated below the round's since", () => {
+    const seen: ChatReplay = { ids: new Set(), oldest: Infinity, atOldest: 0 };
+    noteChatReplay(seen, { id: "late", created_at: 99 }, 100);
+    noteChatReplay(seen, { id: "a", created_at: 150 }, 100);
+    expect([...seen.ids]).toEqual(["a"]);
+    expect(seen.oldest).toBe(150);
+  });
+
+  it("asks below the oldest replayed chat wrap, one past what that second already held", () => {
+    const seen = replayOf([{ id: "a", created_at: 300 }, { id: "b", created_at: 200 }, { id: "c", created_at: 200 }, { id: "c", created_at: 200 }]);
+    expect(chatReplayProbe(filters, spec, 100, seen)).toEqual([
+      { kinds: [1059], authors: ["pkA", "pkB"], since: 100, until: 200, limit: 3 },
+    ]);
+  });
+
+  it("calls the replay cut only for a wrap it didn't bring", () => {
+    const seen = replayOf([{ id: "a", created_at: 300 }, { id: "b", created_at: 200 }]);
+    expect(replayWasCut([{ id: "b" }], seen)).toBe(false);
+    expect(replayWasCut([], seen)).toBe(false);
+    expect(replayWasCut([{ id: "b" }, { id: "older" }], seen)).toBe(true);
+  });
+
+  it("asks nothing without chat addresses or a replayed chat wrap", () => {
+    expect(chatReplayProbe([{ kinds: [1059], authors: ["control-pk"] }], spec, 100, replayOf([{ id: "a", created_at: 1 }]))).toEqual([]);
+    expect(chatReplayProbe(filters, spec, 100, replayOf([]))).toEqual([]);
   });
 });

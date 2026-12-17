@@ -109,6 +109,7 @@ import { useDmProtocolPref } from "@/hooks/useDmProtocolPref";
 import { useDmReplyParents } from "@/hooks/useDmReplyParents";
 import { LegacyFallbackRequired, useDmTransport } from "@/hooks/useDmTransport";
 import { useDmTyping } from "@/hooks/useDmTyping";
+import { useOpenDmWrapRoute } from "@/hooks/useOpenDmWrapRoute";
 import { useIsTouch } from "@/hooks/useIsMobile";
 import { useDmCall } from "@/contexts/DmCallContext";
 import { useDmCallReach } from "@/hooks/useDmCallReach";
@@ -116,6 +117,7 @@ import { useTypedRecently } from "@/hooks/useTypedRecently";
 import { useFollowSearch, useSearchProfiles, type SearchProfile } from "@/hooks/useSearchProfiles";
 import { concordInviteReadKey, dmReadKey, useReadStampsSig, useReadStateActions } from "@/hooks/useReadState";
 import { usePageCovered } from "@/lib/settingsOverlay";
+import { isReadingNow, onReadingResumed } from "@/lib/activeRooms";
 import { useNotifLevels, dmScopeKey, type NotifLevel } from "@/hooks/useNotifLevels";
 import { MuteDropdownItems } from "@/components/MuteMenu";
 import { useMuteStatus } from "@/hooks/useMuteStatus";
@@ -1020,11 +1022,10 @@ const Conversation = memo(function Conversation({
     const latest = latestAt;
     if (latest <= 0) return;
     const stamp = () => {
-      if (document.visibilityState === "visible") markRead(dmReadKey(conversation), latest);
+      if (isReadingNow()) markRead(dmReadKey(conversation), latest);
     };
     stamp();
-    document.addEventListener("visibilitychange", stamp);
-    return () => document.removeEventListener("visibilitychange", stamp);
+    return onReadingResumed(stamp);
   }, [messages, latestAt, conversation, markRead, covered]);
 
   const handleSubmit = useCallback(
@@ -3021,6 +3022,9 @@ export function DMsPage({ pane }: { pane?: "invite" | "nearby" } = {}) {
   // Tell the native notification service this thread is on screen. Must match
   // its `enqueueRoomMessage` key: `dm:<conversationKey>`.
   useActiveRoom(activePeer ? `dm:${activePeer}` : undefined);
+
+  // A notification for a DM its worker couldn't open names the wrap, not the conversation.
+  useOpenDmWrapRoute(!activePeer && !pane);
 
   // The last thread opened, which Android back from the list returns to; unlike
   // `renderedPeer` it outlives the slid-out thread's unmount.
