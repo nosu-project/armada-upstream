@@ -21,6 +21,7 @@ import type { ProfileImeta } from "@/lib/profileImeta";
 import { isForegroundNotifyReady } from "@/hooks/useForegroundNotificationSettings";
 import { useCommunityList } from "@/concord/hooks/useCommunityList";
 import { decryptNotificationIcon } from "@/concord/lib/image";
+import { COMMUNITY_PICTURE_MAX_BYTES } from "@/concord/lib/guestbook";
 import { sentDuringMembership } from "@/concord/lib/membershipFloor";
 import { FUTURE_HOLD_MS, FUTURE_HORIZON_MS } from "@/concord/lib/stream";
 import { isRoomActive } from "@/lib/activeRooms";
@@ -28,6 +29,7 @@ import { desktop, isDesktop, requestDesktopAttention, showDesktopWindow } from "
 import { desktopNotificationTag } from "@/lib/desktopNotificationTag";
 import { getDisplayName } from "@/lib/getDisplayName";
 import { mediaSrc } from "@/lib/mediaPolicy";
+import { screenUnlocked, watchScreenLock } from "@/lib/screenLock";
 import { backgroundPushActive } from "@/lib/nappPush";
 import { dm17IncomingAnyMuted, peekDm17Muted, peekDm17Screen, queryDm17Conversations, queryDm17Screen } from "@/lib/nip17/dm17Store";
 import { dmScreenOf, EMPTY_DM_SCREEN, mergeDmScreens, strangerDmFiltered } from "@/lib/dmStrangerFilter";
@@ -208,6 +210,31 @@ export async function showPageOsNotification(
   if (abort()) return null;
   beginPresentation();
   return new Notification(title, options);
+}
+
+/**
+ * Put a DM's text into the generic notification the worker showed for its wrap (tagged by the
+ * wrap id), silently. Only while that notification is still shown: a dismissed one stays gone.
+ */
+export async function fillWorkerDmNotification(
+  wrapId: string,
+  presented: PresentedNotification,
+  path: string,
+): Promise<boolean> {
+  const registration = await navigator.serviceWorker?.getRegistration();
+  if (!registration || typeof registration.getNotifications !== "function") return false;
+  const [shown] = await registration.getNotifications({ tag: wrapId });
+  if (!shown) return false;
+  await registration.showNotification(presented.title, {
+    body: presented.body,
+    icon: presented.icon,
+    badge: presented.badge,
+    tag: wrapId,
+    silent: true,
+    renotify: false,
+    data: { ...(shown.data ?? {}), url: path || "/" },
+  } as NotificationOptions);
+  return true;
 }
 
 function rasterizeFirstFrame(url: string, size = 128): Promise<string | undefined> {
@@ -391,6 +418,7 @@ export function useForegroundNotifications(): void {
     eventStore,
     nostr,
     dmRequestPolicy: config.pushPrefs.dmRequests,
+    dmPreviews: config.pushPrefs.dmPreviews === true,
     strangerFilter,
     mediaPolicy,
     blossomServers,
@@ -409,11 +437,18 @@ export function useForegroundNotifications(): void {
     eventStore,
     nostr,
     dmRequestPolicy: config.pushPrefs.dmRequests,
+    dmPreviews: config.pushPrefs.dmPreviews === true,
     strangerFilter,
     mediaPolicy,
     blossomServers,
     joinedAtByCommunity,
   };
+
+  // DM text shows only while the screen is known to be unlocked.
+  const dmPreviews = config.pushPrefs.dmPreviews === true;
+  useEffect(() => {
+    if (dmPreviews && !isNativeRuntime()) void watchScreenLock();
+  }, [dmPreviews]);
 
   // Stranger DMs held for the filter's memberships, released once they're read.
   const strangerPolicyWaiters = useRef(new Set<() => void>());
@@ -1000,7 +1035,12 @@ export function useForegroundNotifications(): void {
         void (async () => {
           // A visible page may cover a missing PushEvent only for exact events the worker can arbitrate.
           if (!handed && !canCoordinateExactEvent() && !(await pageOwnsPresentation())) return;
-          if (workerOwnsCandidate(cand, roomKey)) return;
+          // A wrap the worker couldn't open and claimed after the page ran out of time shows its
+          // generic text; with previews on, the page fills that notification in once it opens it.
+          const fillWorkerNotification = cand.plane === "dm" && Boolean(cand.wrapId) && c.dmPreviews
+            && !isDesktop() && workerOwnsCandidate(cand, roomKey);
+          // Checked again when the line is composed: the screen may lock meanwhile.
+          if (workerOwnsCandidate(cand, roomKey) && !fillWorkerNotification) return;
           // Composing is deferred past the last active-room check so an unshown notification leaves no
           // line in the room body.
           let presented: PresentedNotification | undefined;
@@ -1017,10 +1057,13 @@ export function useForegroundNotifications(): void {
               badge: NOTIFICATION_BADGE_ICON,
             };
           } else {
-            const [{ name, avatar }, room, mentionNames] = await Promise.all([
+            const [{ name, avatar }, room, mentionNames, communityAvatar] = await Promise.all([
               profileFor(cand.author),
               roomIdentityFor(cand, relayUrl, communityId),
               mentionNamesFor(cand.content),
+              cand.authorPicture
+                ? decryptNotificationIcon(cand.authorPicture, ctx.current.blossomServers, ctx.current.mediaPolicy, COMMUNITY_PICTURE_MAX_BYTES)
+                : undefined,
             ]);
             message = {
               plane: cand.plane,
@@ -1028,7 +1071,7 @@ export function useForegroundNotifications(): void {
               // `body` is truncated; `content` is the raw text the preview pipeline needs.
               content: cand.content ?? cand.body ?? "",
               authorName: cand.authorNickname || name,
-              authorAvatar: avatar,
+              authorAvatar: communityAvatar ?? avatar,
               roomTitle: room.title,
               roomImage: room.image,
               mention: cand.mention,
@@ -1036,6 +1079,7 @@ export function useForegroundNotifications(): void {
               threadReply: cand.threadReply,
               imetaMime: cand.imetaMime,
               mentionNames,
+              hideText: cand.plane === "dm" && !(c.dmPreviews && screenUnlocked()),
             };
           }
 
@@ -1043,6 +1087,10 @@ export function useForegroundNotifications(): void {
             // Re-check: the user may have focused the conversation during profile resolution.
             if (cand.author === user.pubkey || isRoomActive(roomKey)) {
               suppress(roomKey);
+              return;
+            }
+            if (fillWorkerNotification) {
+              if (message && !message.hideText) await fillWorkerDmNotification(cand.wrapId!, presentNotification(message), path);
               return;
             }
             // Accumulate lines so a busy room reads as a thread (like native MessagingStyle).

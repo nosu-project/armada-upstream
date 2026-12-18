@@ -1,3 +1,5 @@
+import { emojiTags, readRumorEmoji } from "@/concord/lib/emojiSet";
+import { sealedEmojiFor } from "@/concord/lib/sealedEmoji";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { EventTemplate, NostrEvent } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
@@ -158,6 +160,39 @@ describe("chat plane (CORD-03)", () => {
     expect(folded.messages[0].tags).toContainEqual(["edited", "2"]);
   });
 
+  it("draws an edit's emoji, and keeps the original's under an edit carrying none (CORD-04 §11)", async () => {
+    const channel = makeChannel();
+    const alice = signer();
+    const emoji = (shortcode: string, n: number) =>
+      emojiTags({ shortcode, image: { url: `https://blossom.example/${n.toString(16).padStart(64, "0")}`, key: "a".repeat(64), nonce: "b".repeat(32), hash: n.toString(16).padStart(64, "c") }, m: "image/png" });
+    const msg = chatRumor(alice, KIND_MESSAGE, "hi :party:", 1000, emoji("party", 1));
+    const edit = chatRumor(alice, KIND_EDIT, "hi :party: :wave:", 2000, [["e", msg.id], ...emoji("party", 1), ...emoji("wave", 2)]);
+    const other = chatRumor(alice, KIND_MESSAGE, "yo :party:", 1100, emoji("party", 1));
+    const textOnly = chatRumor(alice, KIND_EDIT, "yo :party: !", 2100, [["e", other.id]]);
+    const wraps = await Promise.all([msg, edit, other, textOnly].map((r) => wrapChat(r, channel, alice)));
+    const byContent = new Map(foldTimeline(await openChatBatch(wraps, channel)).messages.map((m) => [m.content, m.tags]));
+
+    const edited = byContent.get("hi :party: :wave:")!;
+    expect([...readRumorEmoji(edited).sealed.keys()].sort()).toEqual(["party", "wave"]);
+    // Still one imeta per image: a second for one URL would read as ambiguous.
+    expect(edited.filter((t) => t[0] === "imeta")).toHaveLength(2);
+    expect([...readRumorEmoji(byContent.get("yo :party: !")!).sealed.keys()]).toEqual(["party"]);
+  });
+
+  it("keeps an emoji an earlier edit drew under a later edit that tags none", async () => {
+    const channel = makeChannel();
+    const alice = signer();
+    const wave = emojiTags({ shortcode: "wave", image: { url: `https://blossom.example/${"2".padStart(64, "0")}`, key: "a".repeat(64), nonce: "b".repeat(32), hash: "2".padStart(64, "c") }, m: "image/png" });
+    const msg = chatRumor(alice, KIND_MESSAGE, "hi", 1000);
+    const first = chatRumor(alice, KIND_EDIT, "hi :wave:", 2000, [["e", msg.id], ...wave]);
+    // From a client that edits text only.
+    const second = chatRumor(alice, KIND_EDIT, "hi :wave: again", 3000, [["e", msg.id]]);
+    const wraps = await Promise.all([msg, second, first].map((r) => wrapChat(r, channel, alice)));
+    const [folded] = foldTimeline(await openChatBatch(wraps, channel)).messages;
+    expect(folded.content).toBe("hi :wave: again");
+    expect([...readRumorEmoji(folded.tags).sealed.keys()]).toEqual(["wave"]);
+  });
+
   it("honors moderation: banned authors dropped, authorized in-batch deletes applied", async () => {
     const channel = makeChannel();
     const alice = signer();
@@ -295,6 +330,22 @@ describe("chat plane (CORD-03)", () => {
     expect([...tally.keys()].sort()).toEqual([":catJAM:", ":pepe:"]);
     expect(tally.get(":catJAM:")?.url).toBeUndefined();
     expect(tally.get(":pepe:")?.url).toBe("https://x/pepe.png");
+  });
+
+  it("keeps each reactor's community emoji keys on its own reaction, teaching nothing else (CORD-04 §11)", async () => {
+    const channel = makeChannel();
+    const alice = signer();
+    const bob = signer();
+    const msg = chatRumor(alice, KIND_MESSAGE, "react to me", 1000);
+    const image = (key: string) => ({ url: "https://blossom.test/lgtm", key: key.repeat(64), nonce: "b".repeat(32), hash: "c".repeat(64) });
+    const sealedTags = (key: string) => [["e", msg.id], ...emojiTags({ shortcode: "lgtm", image: image(key), m: "image/png" })];
+    // Bob's keys are wrong: they draw only his own reaction, never Alice's, nor anyone's message.
+    const reactions = [chatRumor(alice, KIND_REACTION, ":lgtm:", 1100, sealedTags("a")), chatRumor(bob, KIND_REACTION, ":lgtm:", 1200, sealedTags("d"))];
+    const wraps = await Promise.all([wrapChat(msg, channel, alice), wrapChat(reactions[0], channel, alice), wrapChat(reactions[1], channel, bob)]);
+    const entry = foldTimeline(await openChatBatch(wraps, channel)).reactions.get(msg.id)!.get(":lgtm:")!;
+    expect(entry.sealed?.get(alice.pubkey)?.pointer.key).toBe("a".repeat(64));
+    expect(entry.sealed?.get(bob.pubkey)?.pointer.key).toBe("d".repeat(64));
+    expect(sealedEmojiFor("https://blossom.test/lgtm")).toBeUndefined();
   });
 
   it("removes a reaction when its rumor is deleted in-batch (kind-5 self-delete)", async () => {

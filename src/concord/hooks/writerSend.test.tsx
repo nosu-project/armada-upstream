@@ -11,7 +11,9 @@ import { finalizeEvent, generateSecretKey, getPublicKey, type EventTemplate, typ
 import type { ReactNode } from "react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { openChatBatch } from "@/concord/lib/chat";
+import { foldTimeline, openChatBatch } from "@/concord/lib/chat";
+import { channelRules } from "@/concord/lib/channelJudges";
+import { currentGuestbookGroup, type CoalescedMember, type GuestbookHistory } from "@/concord/lib/guestbook";
 import { channelsView } from "@/concord/lib/community";
 import { foldControlState, openControlWraps, type FoldedControl } from "@/concord/lib/control";
 import { accessPlane, parseDelivery, type ParsedDelivery } from "@/concord/lib/delivery";
@@ -20,6 +22,7 @@ import { KIND_REACTION } from "@/concord/lib/kinds";
 import { openWrap } from "@/concord/lib/stream";
 import type { Community } from "@/concord/lib/types";
 import { adoptWriterDeliveries, writerKeysReady } from "@/concord/lib/writerKeys";
+import { clearBoundedMaps } from "@/lib/boundedMap";
 
 import actors from "@/concord/lib/fixtures/cord25/writers.actors.json";
 import fixture from "@/concord/lib/fixtures/cord25/writers.json";
@@ -29,6 +32,7 @@ const h = vi.hoisted(() => ({
   user: undefined as unknown,
   folded: undefined as unknown,
   timeouts: new Map<string, unknown>(),
+  history: undefined as unknown,
 }));
 
 vi.mock("@nostrify/react", () => ({
@@ -51,7 +55,7 @@ vi.mock("@/concord/hooks/useControlPlane", async (orig) => ({
 vi.mock("@/concord/hooks/useGuestbook", async (orig) => ({
   ...(await orig<typeof import("@/concord/hooks/useGuestbook")>()),
   // As the real hook: nothing is read for an undefined community.
-  useGuestbook: (cm: unknown) => ({ history: undefined, timeouts: cm ? h.timeouts : new Map(), nicknames: new Map(), coalesced: new Map(), data: [] }),
+  useGuestbook: (cm: unknown) => ({ history: cm ? h.history : undefined, timeouts: cm ? h.timeouts : new Map(), nicknames: new Map(), coalesced: new Map(), data: [] }),
 }));
 
 const { useSendMessage } = await import("@/concord/hooks/useChannel");
@@ -187,6 +191,73 @@ describe("sending while timed out (CORD-04 §8, Vector `refuse_while_timed_out`)
     } finally {
       h.timeouts = new Map();
       h.folded = folded;
+    }
+  });
+});
+
+describe("the sender's own post in a restricted Channel", () => {
+  // A Guestbook naming the member away: a Join, then a Leave with no later Join
+  // reaching this device (as a join whose Join never published leaves it).
+  const away: GuestbookHistory = new Map([[actors.member, [
+    { pubkey: actors.member, state: "join", ms: 1_000, rumorId: "j", fromSnapshot: false },
+    { pubkey: actors.member, state: "leave", ms: 2_000, rumorId: "l", fromSnapshot: false },
+  ] as CoalescedMember[]]]);
+
+  it("is shown to its sender, now and after a reload, though the ledger doesn't stand behind it for other readers", async () => {
+    h.user = userOf(hex32(actors.member_secret));
+    h.history = away;
+    h.published = [];
+    try {
+      const { result } = renderHook(() => useSendMessage(community, general), { wrapper });
+      await act(async () => {
+        await result.current.mutateAsync({ content: "mine, while the Guestbook says away" });
+      });
+      const wrap = h.published.find((e) => e.kind === 1059 && e.pubkey === writerPk)!;
+      // What a reload reads back: the opened wrap, judged by the same rules.
+      const [opened] = await openChatBatch([wrap], general, { remember: false });
+      const rules = channelRules(folded, actors.general, community.id, new Map(), away, Date.now());
+      const mine = foldTimeline([opened], undefined, { self: actors.member, ...rules });
+      expect(mine.messages.map((m) => m.content)).toEqual(["mine, while the Guestbook says away"]);
+      const theirs = foldTimeline([opened], undefined, { self: c.owner, ...rules });
+      expect(theirs.messages).toEqual([]);
+    } finally {
+      h.history = undefined;
+    }
+  });
+
+  it("publishes a Join with the post, which ends the Leave for every reader (CORD-03 §1 Departures)", async () => {
+    clearBoundedMaps(); // the Join the test above owed
+    h.user = userOf(hex32(actors.member_secret));
+    h.history = away;
+    h.published = [];
+    try {
+      const { result } = renderHook(() => useSendMessage(community, general), { wrapper });
+      await act(async () => {
+        await result.current.mutateAsync({ content: "back again" });
+      });
+      const gb = currentGuestbookGroup(community);
+      const joinWrap = h.published.find((e) => e.kind === 1059 && e.pubkey === gb.pk)!;
+      const join = openWrap(joinWrap, gb)!;
+      expect(join.content).toBe("join");
+      const wrap = h.published.find((e) => e.kind === 1059 && e.pubkey === writerPk)!;
+      const [opened] = await openChatBatch([wrap], general, { remember: false });
+      expect(join.ms).toBe(opened.ms);
+
+      const rejoined: GuestbookHistory = new Map([[actors.member, [
+        ...away.get(actors.member)!,
+        { pubkey: actors.member, state: "join", ms: join.ms, rumorId: join.rumorId, fromSnapshot: false },
+      ] as CoalescedMember[]]]);
+      const rules = channelRules(folded, actors.general, community.id, new Map(), rejoined, Date.now());
+      expect(foldTimeline([opened], undefined, { self: c.owner, ...rules }).messages.map((m) => m.content)).toEqual(["back again"]);
+
+      // A second send before the Guestbook reads the Join back owes no second Join.
+      h.published = [];
+      await act(async () => {
+        await result.current.mutateAsync({ content: "and again" });
+      });
+      expect(h.published.filter((e) => e.pubkey === gb.pk)).toEqual([]);
+    } finally {
+      h.history = undefined;
     }
   });
 });

@@ -58,6 +58,8 @@ export interface SwConcordStream {
   timeouts?: { pk: string; fromSecs: number; until: number }[];
   /** The Nicknames members go by in this Community (CORD-04 §10), by pubkey. */
   nicknames?: Record<string, string>;
+  /** The encrypted pictures riding them (CORD-04 §10), as the icon's pointer, by pubkey. */
+  pictures?: Record<string, { url: string; key: string; nonce: string; hash: string }>;
   /** Membership start (ms); anything sent earlier never notifies. */
   joinedAtMs?: number;
   /** Drop non-mention messages after decrypting this encrypted stream. */
@@ -94,6 +96,8 @@ export interface SwPushConfig {
   strangerFilter?: SwStrangerFilter;
   /** Global DM fallback when a conversation has no explicit level. */
   directMessages?: boolean;
+  /** Show a DM's text; absent = the sender's name only (`PushPrefs.dmPreviews`). */
+  dmPreviews?: boolean;
   /** Explicit per-conversation notification levels, keyed by canonical DM key. */
   dmLevels?: Record<string, "all" | "mentions" | "nothing">;
   /**

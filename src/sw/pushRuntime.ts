@@ -26,6 +26,7 @@ import {
   PLANE_KINDS,
 } from "@/concord/lib/kinds";
 import { decryptNotificationIcon } from "@/concord/lib/image";
+import { COMMUNITY_PICTURE_MAX_BYTES } from "@/concord/lib/guestbook";
 import { writeRumors } from "@/concord/lib/rumorStore";
 import { noteConcordArrivals } from "@/concord/lib/concordArrivals";
 import { hasEveryoneMention } from "@/concord/lib/everyoneMention";
@@ -362,10 +363,16 @@ async function present(
   profileRelays: string[],
   /** The name the sender goes by in this Community (CORD-04 §10), over their profile's. */
   nickname?: string,
+  /** The picture riding that Nickname, over their profile's. */
+  picture?: ImagePointer,
 ): Promise<PreparedPush> {
   const mentioned = mentionPubkeys(msg.content).slice(0, MAX_MENTION_LOOKUPS);
-  const profiles = await profilesFor([...new Set([author, ...mentioned])], profileRelays, policy);
-  const { name: profileName = getDisplayName(undefined), avatar } = profiles.get(author) ?? {};
+  const [profiles, communityAvatar] = await Promise.all([
+    profilesFor([...new Set([author, ...mentioned])], profileRelays, policy),
+    picture ? decryptNotificationIcon(picture, APP_BLOSSOM_SERVERS, policy, COMMUNITY_PICTURE_MAX_BYTES) : undefined,
+  ]);
+  const { name: profileName = getDisplayName(undefined), avatar: profileAvatar } = profiles.get(author) ?? {};
+  const avatar = communityAvatar ?? profileAvatar;
   const name = nickname || profileName;
   // An unnamed mention keeps its raw token: "@Anonymous" would name nobody.
   const mentionNames = new Map<string, string>();
@@ -390,7 +397,8 @@ async function present(
     icon: presented.icon,
     badge: presented.badge,
     timestamp: route.timestamp,
-    accumulate: true,
+    // Identical content-blind lines would only repeat themselves.
+    accumulate: !full.hideText,
     roomKey: route.roomKey,
     eventId: route.eventId,
   };
@@ -515,6 +523,7 @@ async function prepareDm(
       plane: "dm",
       kind: opened.kind,
       content: opened.content,
+      hideText: cfg.dmPreviews !== true,
       imetaMime: firstImetaMime(opened.tags),
       threadReply: isThreadReply(opened.kind, opened.tags),
     },
@@ -639,6 +648,7 @@ async function prepareConcord(
     policy,
     profileRelaysFor(cfg, relays),
     stream.nicknames?.[opened.author],
+    stream.pictures?.[opened.author],
   );
 }
 

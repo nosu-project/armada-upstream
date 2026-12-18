@@ -779,6 +779,8 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
   const { mutateAsync: uploadFile } = useUploadFile();
   const preflightUpload = useUploadPreflight();
   const { emojis: customEmojis } = useCustomEmojis();
+  // A Community's emoji are images only inside its encryption, never stickers.
+  const hasStickers = useMemo(() => customEmojis.some((e) => !e.sealed), [customEmojis]);
   const { toast } = useToast();
   const intl = useIntl();
   const { config } = useAppContext();
@@ -1834,7 +1836,8 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
       }
     }
 
-    const emojiTags = collectEmojiTags(finalContent, customEmojis);
+    // A community emoji's keys ride only inside its Community's encrypted rumors (CORD-04 §11).
+    const emojiTags = collectEmojiTags(finalContent, customEmojis, { sealed: appScope?.kind === "concord" });
     tags.push(...emojiTags);
 
     // NIP-92 imeta, matched by EXACT upload URL: Blossom names blobs by canonical
@@ -1862,7 +1865,7 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
     if (forwardedContentTags.current.length) {
       const forwarded = contentTagsFor(forwardedContentTags.current, finalContent, {
         urls: processedUrls,
-        shortcodes: new Set(emojiTags.map(([, shortcode]) => shortcode)),
+        shortcodes: new Set(emojiTags.filter(([name]) => name === "emoji").map(([, shortcode]) => shortcode)),
       });
       for (const tag of forwarded) {
         if (tag[0] === "imeta") {
@@ -2174,7 +2177,7 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
   }, [compact]);
   const pickerTabs: readonly PillTab<PickerTab>[] = [
     { id: "emoji", label: intl.formatMessage(msg.emoji), icon: Smile },
-    ...(customEmojis.length > 0 ? [{ id: "stickers" as const, label: intl.formatMessage({ id: "chatComposer.stickers", defaultMessage: "Stickers" }), icon: Sticker }] : []),
+    ...(hasStickers ? [{ id: "stickers" as const, label: intl.formatMessage({ id: "chatComposer.stickers", defaultMessage: "Stickers" }), icon: Sticker }] : []),
     ...(compact ? [{ id: "gif" as const, label: intl.formatMessage({ id: "chatComposer.gif", defaultMessage: "GIF" }), icon: GifGlyph }] : []),
   ];
   const showPickerTabs = pickerTab !== "games" && (compact || (pickerTab !== "gif" && pickerTabs.length > 1));

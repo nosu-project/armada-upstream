@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   callsForTabAttention,
   desktopSafeNotificationIcon,
+  fillWorkerDmNotification,
   foregroundPushRoomKey,
   futureHold,
   pageMayShowOsNotification,
@@ -13,6 +14,7 @@ import {
   showPageOsNotification,
 } from "@/hooks/useForegroundNotifications";
 import { writePushState } from "@/lib/pushState";
+import { SCREEN_STATE_KEY } from "@/lib/screenLock";
 import { pushScope as realPushScope } from "@/sw/pushRuntime";
 import { installServiceWorker, type PushRuntime } from "@/sw/worker";
 
@@ -469,6 +471,40 @@ describe("page / service-worker presentation ownership", () => {
       data: { url: "/dm/alice" },
     });
     expect(pageConstructor).not.toHaveBeenCalled();
+  });
+
+  it("fills a DM's text into the worker's still-shown fallback, silently and under its tag", async () => {
+    const showNotification = vi.fn(async () => undefined);
+    const getNotifications = vi.fn(async () => [{ data: { event_id: "w".repeat(64), url: "/dm" } }]);
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification, getNotifications })) },
+    });
+    const presented = { title: "Alice", body: "meet at 8", icon: "/a.png", badge: "/b.png" };
+
+    await expect(fillWorkerDmNotification("w".repeat(64), presented, "/dm/alice")).resolves.toBe(true);
+    expect(getNotifications).toHaveBeenCalledWith({ tag: "w".repeat(64) });
+    expect(showNotification).toHaveBeenCalledWith("Alice", {
+      body: "meet at 8",
+      icon: "/a.png",
+      badge: "/b.png",
+      tag: "w".repeat(64),
+      silent: true,
+      renotify: false,
+      data: { event_id: "w".repeat(64), url: "/dm/alice" },
+    });
+  });
+
+  it("doesn't bring back a fallback the user already dismissed", async () => {
+    const showNotification = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", {
+      serviceWorker: {
+        getRegistration: vi.fn(async () => ({ showNotification, getNotifications: vi.fn(async () => []) })),
+      },
+    });
+    const presented = { title: "Alice", body: "meet at 8", icon: "/a.png", badge: "/b.png" };
+
+    await expect(fillWorkerDmNotification("w".repeat(64), presented, "/dm/alice")).resolves.toBe(false);
+    expect(showNotification).not.toHaveBeenCalled();
   });
 
   it("uses the page constructor on desktop even though a service worker is registered", async () => {
@@ -936,6 +972,40 @@ describe("Web Push inline presentation", () => {
       runtime: { preparePush: async () => result },
       ...extra,
     });
+
+  describe("DM text only while the screen is unlocked", () => {
+    const page = { url: "https://armada.buzz/", visibilityState: "hidden", focused: false };
+    const dmPreviewsSeen = async (
+      clients: WindowClientStub[],
+      report?: { state: string; at: number },
+    ) => {
+      const seen: unknown[] = [];
+      const worker = loadWorker({
+        pushConfig: { policy: "generic", self: "me", knownPeers: [], sk: "aa", dmPreviews: true },
+        runtime: {
+          preparePush: async (_data: unknown, config: unknown) => {
+            seen.push((config as { dmPreviews?: boolean }).dmPreviews);
+            return prepared();
+          },
+        },
+        clients,
+      });
+      if (report) await writePushState(SCREEN_STATE_KEY, report);
+      await worker.push({ scope: "dm", event_id: "w", event: wrapEvent });
+      return seen[0];
+    };
+
+    it("keeps the text on a fresh unlocked report from an open page", async () => {
+      expect(await dmPreviewsSeen([page], { state: "unlocked", at: Date.now() })).toBe(true);
+    });
+
+    it("hides it on a locked, stale or missing report, or with no page open", async () => {
+      expect(await dmPreviewsSeen([page], { state: "locked", at: Date.now() })).toBe(false);
+      expect(await dmPreviewsSeen([page], { state: "unlocked", at: Date.now() - 10 * 60_000 })).toBe(false);
+      expect(await dmPreviewsSeen([page])).toBe(false);
+      expect(await dmPreviewsSeen([], { state: "unlocked", at: Date.now() })).toBe(false);
+    });
+  });
 
   it("presents the bundle's answer instead of the gateway's static wake-up", async () => {
     const worker = withRuntime(prepared());
@@ -1755,6 +1825,33 @@ describe("napp.push.payload", () => {
     expect(title).toBe("Armada");
     expect(opts.body).toBe("New message");
     expect(opts.tag).toBe("w1");
+  });
+
+  it("shows nothing for an event no plane claims where the runtime allows silence", async () => {
+    const worker = loadWorker({
+      runtime: { preparePush: vi.fn(async () => undefined), pushScope: () => undefined },
+      pushConfig: { self: "me" },
+      ...SILENCE_ALLOWED,
+    });
+
+    await worker.pushPayload(payload({ event: wrapEvent }));
+
+    expect(worker.showNotification).not.toHaveBeenCalled();
+  });
+
+  it("shows the quiet sync, not a generic message, for an event no plane claims where one is required", async () => {
+    const worker = loadWorker({
+      runtime: { preparePush: vi.fn(async () => undefined), pushScope: () => undefined },
+      pushConfig: { self: "me" },
+      pushEndpoint: "napp:push",
+      userVisibleOnly: true,
+    });
+
+    await worker.pushPayload(payload({ event: wrapEvent }));
+
+    expect(worker.showNotification).toHaveBeenCalledTimes(1);
+    const [, opts] = worker.showNotification.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(opts).toMatchObject({ body: "Messages synced", silent: true });
   });
 
   it("names the plane in the fallback when the bundle can't open the event", async () => {

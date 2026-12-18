@@ -20,6 +20,7 @@ import { isSealedWrap } from "@/concord/lib/sealWalk";
 import { dmTimerSeconds, isExpired } from "@/lib/nip17/protocol";
 import { reactionContentKey } from "@/hooks/useReactions";
 import { isRenderableReaction } from "@/concord/lib/reactionContent";
+import { readRumorEmoji, withEditedEmoji, type SealedEmoji } from "@/concord/lib/emojiSet";
 import type { RsvpVote } from "@/lib/calendar";
 import type { PollVote } from "@/lib/polls";
 import { verifyOnchainZapRumor, verifyZapRumor, type ZapEntry } from "@/lib/zaps";
@@ -536,6 +537,11 @@ export interface ReactionEntry {
   url?: string;
   /** reactor → the emoji image THEIR reaction named, so a held reactor's can be skipped. */
   urls?: Map<string, string>;
+  /**
+   * reactor → the community emoji their reaction carried, keys and all (CORD-04 §11): a
+   * chip draws the image with the keys of the reaction it shows, never another's.
+   */
+  sealed?: Map<string, SealedEmoji>;
 }
 
 export interface FoldedTimeline {
@@ -644,7 +650,8 @@ export function foldTimeline(
     collapse?: (message: OpenedChat) => boolean;
     /**
      * Posts a restricted Channel's Writers ledger doesn't stand behind (CORD-03 §1):
-     * kept out of the history, and judged again on every fold.
+     * kept out of the history, and judged again on every fold. Never the reader's own,
+     * whose send this device made and which would otherwise vanish as it is sent.
      */
     hold?: (message: OpenedChat) => boolean;
     /** Reactions not counted, by author (CORD-04 §8: ADD_REACTIONS by the Roster as it stands). */
@@ -657,7 +664,7 @@ export function foldTimeline(
   const deletes = new Map<string, Map<string, { citation?: AuthorityCitation; ms: number }>>();
   // ALL edits per target; authorship is judged at apply time so a non-author's
   // later "edit" can't suppress the author's.
-  const edits = new Map<string, Array<{ author: string; content: string; ms: number }>>();
+  const edits = new Map<string, Array<{ author: string; content: string; ms: number; tags: string[][] }>>();
   const reactions = new Map<string, Map<string, ReactionEntry>>();
   // Raw votes per poll id, tallied downstream; orphans resolve once the poll decodes.
   const pollVotes = new Map<string, PollVote[]>();
@@ -674,6 +681,7 @@ export function foldTimeline(
   // sees that something was hidden rather than a silent gap.
   const bannedPosts = new Map<string, OpenedChat>();
   const bannedSelfDeletes = new Set<string>();
+  const held = (ev: OpenedChat) => ev.author !== opts?.self && Boolean(opts?.hold?.(ev));
 
   for (const ev of opened) {
     if (moderation?.banned.has(ev.author)) {
@@ -697,7 +705,7 @@ export function foldTimeline(
     }
     if (ev.kind === KIND_DELETE) {
       // In a Locked window a deletion is judged like any write (CORD-03 §1).
-      if (opts?.hold?.(ev)) continue;
+      if (held(ev)) continue;
       for (const t of ev.tags) {
         if (t[0] !== "e" || !t[1]) continue;
         const target = t[1];
@@ -719,19 +727,19 @@ export function foldTimeline(
     }
     if (ev.kind === KIND_EDIT) {
       // An edit the Writers ledger doesn't stand behind is undone (CORD-03 §1 Take-backs).
-      if (opts?.hold?.(ev)) continue;
+      if (held(ev)) continue;
       const target = eTargetOf(ev);
       if (!target) continue;
       let list = edits.get(target);
       if (!list) edits.set(target, (list = []));
-      list.push({ author: ev.author, content: ev.content, ms: ev.ms });
+      list.push({ author: ev.author, content: ev.content, ms: ev.ms, tags: ev.tags });
       continue;
     }
     if (ev.kind === KIND_REACTION) {
       const target = eTargetOf(ev);
       if (!target || !ev.content || !isRenderableReaction(ev.content)) continue;
       if (deletedReactionIds.has(ev.rumorId)) continue;
-      if (opts?.ignoreReaction?.(ev.author) || opts?.hold?.(ev)) continue;
+      if (opts?.ignoreReaction?.(ev.author) || held(ev)) continue;
       const key = reactionContentKey(ev.content);
       // NIP-30: only the tag naming this reaction's own `:shortcode:` is its image (Vector `parse_chat_rumor`).
       const code = /^:(.+):$/.exec(ev.content)?.[1];
@@ -742,6 +750,9 @@ export function foldTimeline(
       if (!entry) byEmoji.set(key, (entry = { reactors: new Map() }));
       entry.reactors.set(ev.author, ev.rumorId);
       if (url) {
+        // A community emoji's keys ride the reaction (CORD-04 §11), and stay with it.
+        const sealed = readRumorEmoji(ev.tags).sealed.get(code!);
+        if (sealed) (entry.sealed ??= new Map()).set(ev.author, sealed);
         if (!entry.url) entry.url = url;
         (entry.urls ??= new Map()).set(ev.author, url);
       }
@@ -833,13 +844,14 @@ export function foldTimeline(
   for (const [id, list] of edits) {
     const msg = byId.get(id);
     if (!msg) continue;
+    const own = list.filter((e) => e.author === msg.author).sort((a, b) => a.ms - b.ms);
     let best: { content: string; ms: number } | undefined;
-    for (const e of list) {
-      if (e.author !== msg.author) continue;
-      if (!best || e.ms > best.ms) best = e;
-    }
+    for (const e of own) if (!best || e.ms > best.ms) best = e;
     if (best) {
-      const tags = msg.tags.filter(([name]) => name !== "edited");
+      // Each edit's emoji over the last's, in order (CORD-04 §11): one from a client
+      // that tags none keeps what an earlier edit drew.
+      let tags = msg.tags.filter(([name]) => name !== "edited");
+      for (const e of own) tags = withEditedEmoji(tags, e.tags, e.content);
       tags.push(["edited", String(Math.floor(best.ms / 1000))]);
       byId.set(id, { ...msg, content: best.content, tags, editedMs: best.ms });
     }
@@ -901,7 +913,7 @@ export function foldTimeline(
   let nextRevealMs: number | undefined;
   const visible: OpenedChat[] = [];
   for (const ev of byId.values()) {
-    if (opts?.hold?.(ev)) continue;
+    if (held(ev)) continue;
     if (HELD_KINDS.has(ev.kind) && ev.ms > holdCeilingMs) {
       // Past the hour's horizon it isn't held: a later fold meets it as its date nears.
       if (ev.ms <= holdCeilingMs - FUTURE_HOLD_MS + FUTURE_HORIZON_MS && (nextRevealMs === undefined || ev.ms < nextRevealMs)) nextRevealMs = ev.ms;

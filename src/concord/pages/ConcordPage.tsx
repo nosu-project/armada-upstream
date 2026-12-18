@@ -43,7 +43,6 @@ import { mayConnect } from "@/concord/lib/callGate";
 import { sendsIn } from "@/concord/lib/writerKeys";
 import { reactsIn } from "@/concord/lib/channelJudges";
 import { categoryOrder } from "@/concord/lib/rankedWrites";
-import { MemberNicknameDialog } from "@/concord/components/MemberNicknameDialog";
 import { MemberTimeoutDialog } from "@/concord/components/MemberTimeoutDialog";
 import { categoryKey, categoryNames, groupChannelsByCategory, mutedGroupIds, withRankedCategories } from "@/concord/lib/channelCategory";
 import {
@@ -204,6 +203,7 @@ import { useChannels, useControlFold, useDissolved } from "@/concord/hooks/useCo
 import { PAUSE_DURATIONS, useCommunityPause } from "@/concord/hooks/usePause";
 import { CommunityPauseBanner } from "@/concord/components/CommunityPauseBanner";
 import { LegacyControlBanner } from "@/concord/components/LegacyControlBanner";
+import { VerifyInvitesBanner } from "@/concord/components/VerifyInvitesBanner";
 import { PendingJoinNotice } from "@/concord/components/PendingJoinNotice";
 import { usePendingGuestbookJoin } from "@/concord/hooks/usePendingGuestbookJoin";
 import { usePins } from "@/concord/hooks/usePins";
@@ -222,7 +222,7 @@ import { useModeration, useReadCutRetry } from "@/concord/hooks/useModeration";
 import { useChannelRekey, useLinkRefreshWatch, useRefoundResume, useRekeyFocus, useRekeyStranded, type RefoundProgress } from "@/concord/hooks/useRekey";
 import { useCanPost, useCanReact, useUndecryptedWriterKey } from "@/concord/hooks/useWriterAccess";
 import { clockNowMs, nowSecs } from "@/lib/relayClock";
-import { CommunityNicknamesContext } from "@/contexts/CommunityNicknamesContext";
+import { CommunityNicknamesContext, CommunityPicturesContext } from "@/contexts/CommunityNicknamesContext";
 import { isEntitled } from "@/concord/lib/channelAccess";
 import { withKeySettle } from "@/concord/lib/keySettle";
 import { bytesToHex } from "@/concord/lib/derive";
@@ -269,6 +269,8 @@ import { FORM_BAR, FORM_SCROLLER } from "@/components/settings/formColumn";
 // Off the channel's first paint: each is a pane, a dialog or a state the page opens into rarely.
 const CommunitySettingsView = lazy(lazyWithReload(() => import("@/concord/components/CommunitySettingsView").then((m) => ({ default: m.CommunitySettingsView }))));
 const ProjectsView = lazy(lazyWithReload(() => import("@/components/projects/ProjectsView").then((m) => ({ default: m.ProjectsView }))));
+// Its picture cropper is a dependency no channel's first paint should carry.
+const MemberNicknameDialog = lazy(lazyWithReload(() => import("@/concord/components/MemberNicknameDialog").then((m) => ({ default: m.MemberNicknameDialog }))));
 const CreateEventDialog = lazy(lazyWithReload(() => import("@/components/dialogs/CreateEventDialog").then((m) => ({ default: m.CreateEventDialog }))));
 const CommunityBlocked = lazy(lazyWithReload(() => import("@/concord/components/CommunityBlocked").then((m) => ({ default: m.CommunityBlocked }))));
 
@@ -415,7 +417,7 @@ interface ChatMessage2Props {
   onDiscard: ((id: string) => void) | undefined;
   isEditing: boolean;
   onEdit: ((event: ChatMsg) => void) | undefined;
-  onEditSubmit: ((event: ChatMsg, content: string) => Promise<void>) | undefined;
+  onEditSubmit: ((event: ChatMsg, content: string, emoji: string[][]) => Promise<void>) | undefined;
   onEditCancel: () => void;
 }
 
@@ -2211,7 +2213,7 @@ function ConcordCommunityPage() {
     () => new Set([...gitAttachmentsByChannel.values()].flatMap((list) => list.filter((a) => a.detachedAt === undefined).map((a) => a.address.coordinate))),
     [gitAttachmentsByChannel],
   );
-  const { coalesced, nicknames, refound } = useGuestbook(community);
+  const { coalesced, nicknames, pictures, refound } = useGuestbook(community);
 
   // Voice (CORD-07): broker from config; channel rows subscribe to presence themselves.
   const { joinConcordCall, activeCall } = useCall();
@@ -2909,7 +2911,7 @@ function ConcordCommunityPage() {
     [send, clearMessageFocus],
   );
   const { editingId, startEditing, cancelEditing, handleEditSubmit, editLast } = useChatEditing({
-    edit: (original, content) => transport.editMessage?.(original, content),
+    edit: (original, content, emoji) => transport.editMessage?.(original, content, emoji),
     messages: transport.messages,
     isPending: (id) => transport.sendStatusFor?.(id) !== undefined,
     self: user?.pubkey,
@@ -2964,7 +2966,7 @@ function ConcordCommunityPage() {
       if (standing.mayNickname(pubkey)) {
         out.push({
           id: "nickname",
-          label: intl.formatMessage({ id: "concordPage.member.nickname", defaultMessage: "Change nickname" }),
+          label: intl.formatMessage({ id: "concordPage.member.nickname", defaultMessage: "Edit community profile" }),
           icon: Tag,
           onSelect: () => setNicknameTarget(pubkey),
         });
@@ -3505,7 +3507,7 @@ function ConcordCommunityPage() {
                   // The member card's own-name path, reached without finding oneself in the roster.
                   show: !!user && !dissolved && standing.mayNickname(user.pubkey),
                   icon: <Tag className="size-4" />,
-                  label: intl.formatMessage({ id: "concordPage.communityMenu.nickname", defaultMessage: "Change my nickname" }),
+                  label: intl.formatMessage({ id: "concordPage.communityMenu.nickname", defaultMessage: "Edit my community profile" }),
                   onClick: () => user && setNicknameTarget(user.pubkey),
                 },
                 {
@@ -3625,6 +3627,7 @@ function ConcordCommunityPage() {
             {/* It opens Safety, so only for those who can open it. */}
             {moderationAccess.safety && <SuspiciousActivityBanner community={community} channels={channels} folded={folded} onOpen={() => selectPane("safety")} />}
             {offerUpgrade && <LegacyControlBanner key={community.idHex} communityIdHex={community.idHex} onUpgrade={openRotateKeys} />}
+            {!dissolved && <VerifyInvitesBanner key={community.idHex} community={community} folded={folded} />}
             <button
               type="button"
               onClick={() => {
@@ -3852,6 +3855,7 @@ function ConcordCommunityPage() {
       {threadsHost}
       <MemberRolesContext.Provider value={memberRolesValue}>
       <CommunityNicknamesContext.Provider value={nicknames}>
+      <CommunityPicturesContext.Provider value={pictures}>
       <MemberActionsContext.Provider value={memberActionsValue}>
       <MentionRosterContext.Provider value={memberPubkeys}>
       <ConcordMediaHold community={community} trusted={trustedAuthors}>
@@ -4727,14 +4731,17 @@ function ConcordCommunityPage() {
       </MountWhenOpened>
       <MountWhenOpened open={nicknameTarget !== null}>
         {nicknameTarget && (
+          <Suspense fallback={null}>
           <MemberNicknameDialog
             open
             pubkey={nicknameTarget}
             self={nicknameTarget === user?.pubkey}
             initial={standing.nicknames.get(nicknameTarget) ?? ""}
+            initialPicture={standing.pictures.get(nicknameTarget)}
             onOpenChange={(next) => !next && setNicknameTarget(null)}
-            onSubmit={(nick) => standing.setNickname(nicknameTarget, nick)}
+            onSubmit={(nick, picture) => standing.setNickname(nicknameTarget, nick, picture)}
           />
+          </Suspense>
         )}
       </MountWhenOpened>
       <MountWhenOpened open={timeoutTarget !== null}>
@@ -4798,6 +4805,7 @@ function ConcordCommunityPage() {
       </ConcordMediaHold>
       </MentionRosterContext.Provider>
     </MemberActionsContext.Provider>
+    </CommunityPicturesContext.Provider>
     </CommunityNicknamesContext.Provider>
     </MemberRolesContext.Provider>
     </ChannelNavContext.Provider>

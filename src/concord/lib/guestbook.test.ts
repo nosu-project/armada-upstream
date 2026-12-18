@@ -4,6 +4,9 @@ import { describe, expect, it } from "vitest";
 
 import { guestbookGroupKey, random32, bytesToHex } from "@/concord/lib/derive";
 import {
+  joinOwedOnPost,
+  type CoalescedMember,
+  type GuestbookHistory,
   buildJoinRumor,
   buildKickRumor,
   buildLeaveRumor,
@@ -21,6 +24,11 @@ import {
   nicknameToCarry,
   displayNickname,
   foldNicknames,
+  foldNicknameWinners,
+  nicknameIdentities,
+  communityPictureTags,
+  readCommunityPicture,
+  buildNicknameRumor,
 } from "@/concord/lib/guestbook";
 import { KIND_NICKNAME, KIND_SEAL_ENCRYPTED } from "@/concord/lib/kinds";
 import type { OpenedEvent } from "@/concord/lib/stream";
@@ -424,6 +432,63 @@ describe("a Nickname as shown", () => {
   });
 });
 
+describe("a Nickname's picture (CORD-04 §10)", () => {
+  const me = "ab".repeat(32);
+  const pic = (url = "https://blossom.example/a") =>
+    communityPictureTags({ url, mime: "image/webp", x: "11".repeat(32), ox: "22".repeat(32), key: "33".repeat(32), nonce: "44".repeat(16) });
+  const nick = (content: string, ms: number, extra: string[][] = []): OpenedEvent => ({
+    rumorId: `${ms}`.padStart(64, "0"),
+    author: me,
+    kind: KIND_NICKNAME,
+    content,
+    tags: [["p", me], ...extra],
+    ms,
+    createdAt: Math.floor(ms / 1000),
+    sealKind: KIND_SEAL_ENCRYPTED,
+  });
+  const winners = (evs: OpenedEvent[]) => nicknameIdentities(foldNicknameWinners(evs, { nowMs: 10_000_000, mayName: () => true }));
+
+  it("rides its Nickname whole: the newest decides both, so one without a picture shows none", () => {
+    expect(winners([nick("Moth", 5_000, pic())]).pictures.get(me)?.url).toBe("https://blossom.example/a");
+    const later = winners([nick("Moth", 5_000, pic()), nick("Moth", 6_000)]);
+    expect(later.nicknames.get(me)).toBe("Moth");
+    expect(later.pictures.has(me)).toBe(false);
+  });
+
+  it("shows a picture under a blank name", () => {
+    const shown = winners([nick("", 5_000, pic())]);
+    expect(shown.nicknames.has(me)).toBe(false);
+    expect(shown.pictures.has(me)).toBe(true);
+  });
+
+  it("drops a rumor with a second picture tag, leaving the one before it standing", () => {
+    const shown = winners([nick("Moth", 5_000), nick("Spoof", 6_000, [...pic(), ["picture", "https://x.example/b"]])]);
+    expect(shown.nicknames.get(me)).toBe("Moth");
+  });
+
+  it("shows none without one encrypted imeta matching it, while the name still names", () => {
+    const [picture, imeta] = pic();
+    const plain = ["imeta", "url https://blossom.example/a", "m image/webp", `x ${"11".repeat(32)}`, `ox ${"22".repeat(32)}`];
+    const upper = imeta.map((p) => (p.startsWith("decryption-key ") ? `decryption-key ${"AB".repeat(32)}` : p));
+    for (const tags of [[picture], [picture, plain], [picture, imeta, imeta], [picture, upper]]) {
+      const shown = winners([nick("Moth", 5_000, tags)]);
+      expect(shown.nicknames.get(me)).toBe("Moth");
+      expect(shown.pictures.has(me)).toBe(false);
+    }
+  });
+
+  it("is written and carried as signed", () => {
+    const picture = readCommunityPicture(pic())!;
+    expect(buildNicknameRumor(me, me, "Moth", 5_000, undefined, picture).tags).toEqual(expect.arrayContaining(pic()));
+    const carried = nicknameToCarry([{ ...nick("Moth", 5_000, pic()), streamPk: "01".repeat(32) }], { me, livePk: "02".repeat(32), nowMs: 10_000_000, mayName: () => true });
+    expect(carried?.picture?.tags).toEqual(pic());
+    expect(nicknameToCarry(
+      [{ ...nick("Moth", 5_000, pic()), streamPk: "01".repeat(32) }, { ...nick("Moth", 5_000), streamPk: "02".repeat(32) }],
+      { me, livePk: "02".repeat(32), nowMs: 10_000_000, mayName: () => true },
+    )?.picture).toBeDefined();
+  });
+});
+
 describe("a Join's invite attribution (CORD-05 §1, Vector `invited_by`)", () => {
   it("takes the first invite tag carrying creator and label, skipping a shorter one", () => {
     const member = "ab".repeat(32);
@@ -555,5 +620,32 @@ describe("whose snapshot an epoch takes (CORD-02 §5, Vector `snapshot_authority
       expect(coalesced.get(bob.pubkey)?.state).toBe("join");
       expect(coalesced.has(alice.pubkey)).toBe(false);
     });
+  });
+});
+
+describe("joinOwedOnPost (CORD-03 §1 Departures)", () => {
+  const me = "a".repeat(64);
+  const entry = (state: CoalescedMember["state"], ms: number): CoalescedMember => ({ pubkey: me, state, ms, rumorId: String(ms), fromSnapshot: false });
+  const history = (...entries: CoalescedMember[]): GuestbookHistory => new Map([[me, entries]]);
+
+  it("owes a Join dated at the post when the latest entry is the member's own Leave", () => {
+    expect(joinOwedOnPost(history(entry("join", 1_000), entry("leave", 2_000)), me, 5_000)).toBe(5_000);
+  });
+
+  it("owes nothing while a Join stands, after a Kick, or with no history read", () => {
+    expect(joinOwedOnPost(history(entry("leave", 2_000), entry("join", 3_000)), me, 5_000)).toBeUndefined();
+    expect(joinOwedOnPost(history(entry("join", 1_000), entry("kick", 2_000)), me, 5_000)).toBeUndefined();
+    expect(joinOwedOnPost(undefined, me, 5_000)).toBeUndefined();
+    expect(joinOwedOnPost(new Map(), me, 5_000)).toBeUndefined();
+  });
+
+  it("owes nothing for a post the Leave doesn't precede", () => {
+    expect(joinOwedOnPost(history(entry("leave", 5_000)), me, 5_000)).toBeUndefined();
+  });
+
+  it("reuses a Join already owed past the Leave, and redates one from before it", () => {
+    const left = history(entry("leave", 2_000));
+    expect(joinOwedOnPost(left, me, 5_000, 3_000)).toBe(3_000);
+    expect(joinOwedOnPost(left, me, 5_000, 1_000)).toBe(5_000);
   });
 });

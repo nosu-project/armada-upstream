@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { isRootKeyed } from "@/concord/lib/directInvite";
 import { useNostr } from "@nostrify/react";
 import { clockNowMs, nowSecs } from "@/lib/relayClock";
@@ -81,7 +82,10 @@ import {
 import { withChannelCategory } from "@/concord/lib/channelCategory";
 import { channelPosition, compareChannelOrder, reorderPositions, withChannelPosition } from "@/concord/lib/channelOrder";
 import { channelView, withChannelView } from "@/concord/lib/channelView";
-import { controlGroups, foldControlState, openControlWraps } from "@/concord/lib/control";
+import { controlGroups, foldControlState, openControlWrapsFresh } from "@/concord/lib/control";
+import type { ParsedEdition } from "@/concord/lib/edition";
+import { readPlaneForJoin } from "@/concord/lib/planeSync";
+import { rootVerdict } from "@/concord/lib/rootAuth";
 import { registerStreamKeys } from "@/concord/lib/streamAuth";
 
 /** Bound on the speculative rekey-address scan when privatising (one REQ per held root). */
@@ -160,6 +164,7 @@ export function isJoinRejected(error: unknown): boolean {
     error instanceof BannedFromCommunityError ||
     error instanceof BlockedCommunityError ||
     error instanceof DissolvedCommunityError ||
+    error instanceof ForgedInviteError ||
     error instanceof UnusableRelaysError ||
     error instanceof InviteError
   );
@@ -184,56 +189,89 @@ export class ControlUnreadableError extends Error {
   }
 }
 
+/** Thrown when an invite's root isn't authenticated as the Community's own (CORD-05 §1). */
+export class ForgedInviteError extends Error {
+  constructor() {
+    super(t({ id: "useCommunityActions.forgedInvite", defaultMessage: "This invite couldn't be verified as belonging to the community it names, so it can't be used to join." }));
+    this.name = "ForgedInviteError";
+  }
+}
+
 /**
- * Refuse to join when the CURRENT Banlist names me (CORD-04 §4), before any
- * side effect. Fail CLOSED: a real community always has control editions, so
- * an empty read means withheld/unreachable, not "no ban". NIP-42 authenticated
- * with the control-group keys.
+ * What a join must pass before anything is recorded or published, off one read
+ * of the bundle's Control Plane: its root is the Community's own (CORD-05 §1),
+ * and the CURRENT Banlist doesn't name me (CORD-04 §4). Fail CLOSED: a real
+ * community always has control editions, so a read that opened nothing, or one
+ * that didn't read every relay able to serve the plane to its end, is neither
+ * "no ban" nor "forged", and the join waits. An anchor is self-authenticating,
+ * so the read stops once it is found, each relay having served its newest page
+ * for the ban check, which the fold enforces whatever this one saw.
+ * `checkRoot: false` is for a catch-up, which re-seats channel keys on a root
+ * already held and so asks only the ban, of each relay's newest page.
  *
  * ORDERING INVARIANT: fold the FRESH single-epoch bundle entry, before any
  * merge with a held entry (a merged entry would need cross-epoch snapshot
  * attribution; see headCandidates).
  */
-export async function assertNotBanned(
+export async function assertJoinable(
   nostr: ReturnType<typeof useNostr>["nostr"],
   community: Community,
   pubkey: string,
+  { checkRoot = true }: { checkRoot?: boolean } = {},
 ): Promise<void> {
   // Enforce the single-epoch invariant: a multi-epoch entry could anchor on a
   // stale fragment and let a banned rejoiner through.
   if (community.heldRoots.length !== 1) throw new ControlUnreadableError();
-  const passedKey = `${community.idHex}:${community.heldRoots[0].epoch}:${pubkey}`;
-  const passedAt = notBannedAt.get(passedKey);
-  if (passedAt !== undefined && Date.now() - passedAt < NOT_BANNED_TTL_MS) return;
+  const held = community.heldRoots[0];
+  // By root too, as its hash: a bundle pairing the same identity with another root
+  // reads another plane, and the key needn't carry the secret.
+  const passedKey = `${community.idHex}:${held.epoch}:${bytesToHex(sha256(held.key))}:${pubkey}:${checkRoot}`;
+  const passedAt = joinablePassedAt.get(passedKey);
+  if (passedAt !== undefined && Date.now() - passedAt < JOINABLE_TTL_MS) return;
   const groups = controlGroups(community);
   // Otherwise a gated relay serves nothing and the ban goes unseen.
   registerStreamKeys(groups, community.relays);
-  const authors = groups.map((g) => g.pk);
-  const results = await Promise.all(
-    community.relays.map((url) =>
-      nostr
-        .relay(url)
-        .query([{ kinds: [KIND_WRAP], authors }], { signal: AbortSignal.timeout(12_000) })
-        .catch(() => [] as NostrEvent[]),
-    ),
-  );
   const seen = new Set<string>();
-  const wraps = results.flat().filter((e) => (seen.has(e.id) ? false : seen.add(e.id)));
-  if (wraps.length === 0) throw new ControlUnreadableError();
-  const folded = foldControlState(openControlWraps(wraps, groups), community.id, community.owner);
+  const editions: ParsedEdition[] = [];
+  let anchored = false;
+  const { readable, whole } = await readPlaneForJoin(
+    nostr,
+    community.relays,
+    groups,
+    (page) => {
+      const fresh: NostrEvent[] = [];
+      for (const e of page) {
+        if (seen.has(e.id)) continue;
+        seen.add(e.id);
+        fresh.push(e);
+      }
+      // Opened under THESE keys only: the memos answer by address (openControlWrapsFresh).
+      editions.push(...openControlWrapsFresh(fresh, groups));
+      anchored ||= checkRoot && rootVerdict(editions, community, false) === "anchored";
+    },
+    () => !checkRoot || anchored,
+  );
+  if (checkRoot) {
+    const verdict = rootVerdict(editions, community, readable > 0 && whole === readable);
+    if (verdict === "unread") throw new ControlUnreadableError();
+    if (verdict === "forged") throw new ForgedInviteError();
+  } else if (editions.length === 0) {
+    throw new ControlUnreadableError();
+  }
+  const folded = foldControlState(editions, community.id, community.owner);
   if (folded.banned.has(pubkey)) throw new BannedFromCommunityError();
-  notBannedAt.set(passedKey, Date.now());
+  joinablePassedAt.set(passedKey, Date.now());
 }
 
 /**
- * A passing ban check, by `community:epoch:member`. The check reads the whole Control
- * Plane off every relay, and a pending join retries its chain until a later step
- * (a signer awaiting approval, an unreachable list) succeeds: re-reading it each time
- * cost megabytes per community per retry. A ban landing meanwhile still holds, as
- * every fold drops a banned member's events; this only gates publishing the Join.
+ * A passing join check, by `community:epoch:root:member`. The check reads the whole
+ * Control Plane off every relay, and a pending join retries its chain until a later
+ * step (a signer awaiting approval, an unreachable list) succeeds: re-reading it each
+ * time cost megabytes per community per retry. A ban landing meanwhile still holds,
+ * as every fold drops a banned member's events; this only gates publishing the Join.
  */
-const notBannedAt = new BoundedMap<string, number>({ name: "notBannedAt", max: 256 });
-const NOT_BANNED_TTL_MS = 10 * 60_000;
+const joinablePassedAt = new BoundedMap<string, number>({ name: "joinablePassedAt", max: 256 });
+const JOINABLE_TTL_MS = 10 * 60_000;
 
 export interface InvitePreview {
   communityId: string;
@@ -683,9 +721,9 @@ export function useCommunityActions() {
       // Also here: the optimistic path may join from a pre-grave preview bundle.
       await assertNotDissolved(nostr, bundle);
       const entry = bundleToEntry(bundle, { inviteRef: inviteRefOf(invite) });
-      // CORD-04 §4: check before recording or publishing anything.
+      // CORD-05 §1, CORD-04 §4: check before recording or publishing anything.
       const community = rehydrateCommunity(entry);
-      if (community) await assertNotBanned(nostr, community, user.pubkey);
+      if (community) await assertJoinable(nostr, community, user.pubkey);
       const walkedAway = () => pendingId !== undefined && !hasPendingJoin(user.pubkey, pendingId);
       if (walkedAway()) return { communityId: bundle.community_id, name: bundle.name };
       // Date by the CLICK, not this (possibly resumed) run, so a replay can't
@@ -1855,6 +1893,11 @@ export function useStrandedRecovery(
       if (BigInt(bundle.root_epoch) <= community.rootEpoch) return false;
 
       const fresh = bundleToEntry(bundle, { inviteRef });
+      // As useAdoptListedKeys: the link's creator can post any higher-epoch bundle,
+      // so its root and the Banlist are checked before it replaces the held one.
+      const refreshed = rehydrateCommunity(fresh);
+      if (!refreshed) return false;
+      await assertJoinable(nostr, refreshed, user.pubkey);
       await updateList({ type: "add", entry: fresh });
       queryClient.invalidateQueries({ queryKey: ["concord", "list"] });
 
@@ -1899,7 +1942,7 @@ export function useAdoptListedKeys() {
       const fresh = bundleToEntry(bundle, { inviteRef: inviteRefOf(invite) });
       const community = rehydrateCommunity(fresh);
       if (!community) return false;
-      await assertNotBanned(nostr, community, user.pubkey);
+      await assertJoinable(nostr, community, user.pubkey);
       await updateList({ type: "add", entry: fresh });
       queryClient.invalidateQueries({ queryKey: ["concord", "list"] });
       return true;
