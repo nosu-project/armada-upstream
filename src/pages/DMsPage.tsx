@@ -45,6 +45,7 @@ import { DmInboxNotice } from "@/components/DmInboxNotice";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { PinnedBar, type BarPin } from "@/concord/components/PinnedBar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   DropdownMenu,
@@ -717,7 +718,7 @@ const Conversation = memo(function Conversation({
       ? route.messageId
       : undefined;
   }, [location.pathname, conversation]);
-  const { transport, entries, latestAt, syncing, disappearingTimer, resolveDisappearingTimer, setDisappearingTimer, encryptedIds, dm17Ids, dm17Enabled, legacyPinned, decryptVisible, decryptOne, decryptAll, decryptDeclined, hasEncrypted, send, inboxMissFor, retryInbox, withoutInbox, lookUpInboxes } =
+  const { transport, entries, latestAt, syncing, pins, setPin, disappearingTimer, resolveDisappearingTimer, setDisappearingTimer, encryptedIds, dm17Ids, dm17Enabled, legacyPinned, decryptVisible, decryptOne, decryptAll, decryptDeclined, hasEncrypted, send, inboxMissFor, retryInbox, withoutInbox, lookUpInboxes } =
     useDmTransport(conversation, peers, focusedRumorId);
   const { messages } = transport;
 
@@ -856,6 +857,29 @@ const Conversation = memo(function Conversation({
     setSearchOpen(false);
     setSearchQuery("");
   }, [conversation]);
+
+  const [pinsOpen, setPinsOpen] = useState(false);
+  useEffect(() => {
+    if (pins.length === 0) setPinsOpen(false);
+  }, [pins.length]);
+  useEffect(() => {
+    setPinsOpen(false);
+  }, [conversation]);
+  const barPins = useMemo<BarPin[]>(
+    () => pins.map((pin) => ({
+      rumorId: pin.rumorId,
+      author: pin.author,
+      content: pin.content,
+      tags: pin.tags,
+      createdAt: pin.createdAt,
+    })),
+    [pins],
+  );
+  // A navigation, so Back works and the permalink handling loads the message beyond the window.
+  const jumpToPin = useCallback((rumorId: string) => {
+    stableNavigate(chatRoute({ kind: "dm", peer: dmRouteParam(conversationRef.current), messageId: rumorId }));
+  }, [stableNavigate]);
+  const unpin = useCallback((rumorId: string) => setPin(rumorId, false), [setPin]);
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
@@ -1093,6 +1117,30 @@ const Conversation = memo(function Conversation({
             <TooltipContent>{callTooltip}</TooltipContent>
           </Tooltip>
         )}
+        {pins.length > 0 && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={pinsOpen
+                  ? intl.formatMessage({ id: "dmsPage.hidePins", defaultMessage: "Hide pinned messages" })
+                  : intl.formatMessage({ id: "dmsPage.showPins", defaultMessage: "Show pinned messages" })}
+                aria-pressed={pinsOpen}
+                className={cn(
+                  "size-8 touch:size-11 shrink-0 hover:text-foreground",
+                  pinsOpen ? "text-foreground" : "text-muted-foreground",
+                )}
+                onClick={() => setPinsOpen((v) => !v)}
+              >
+                <Pin className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              <FormattedMessage id="dmsPage.pinnedMessages" defaultMessage="Pinned messages" />
+            </TooltipContent>
+          </Tooltip>
+        )}
         <DropdownMenu touchSheet>
           <DropdownMenuTrigger asChild>
             <Button
@@ -1317,6 +1365,17 @@ const Conversation = memo(function Conversation({
         />
       </header>
 
+      <PinnedBar
+        open={pinsOpen}
+        pins={barPins}
+        proven={false}
+        canUnpin={dm17Enabled}
+        isUnpinning={false}
+        onJump={jumpToPin}
+        onUnpin={unpin}
+        onClose={() => setPinsOpen(false)}
+      />
+
       <CallStageSlot active={inThisCall} />
 
       {/* "Decrypt all" also grants consent for future threads. */}
@@ -1478,6 +1537,9 @@ const Conversation = memo(function Conversation({
                     ? transport.deleteMessage
                     : undefined
                 }
+                // Anyone in the conversation may pin a NIP-17 message; kind 4 can't carry one.
+                isPinned={transport.isPinned?.(msg.id)}
+                onTogglePin={dm17Ids.has(msg.id) ? transport.togglePin : undefined}
                 // NIP-17 rumors are unsigned: offer "View event JSON" instead.
                 rumor={dm17Ids.has(msg.id) ? msg : undefined}
                 knownCommands={knownCommands}
@@ -1522,6 +1584,7 @@ const Conversation = memo(function Conversation({
             : intl.formatMessage({ id: "dmsPage.composer.message", defaultMessage: "Message {name}…" }, { name })}
           replyTo={replyTo}
           sealed
+          carriesPrivateItems
           onCancelReply={() => setReplyTo(undefined)}
           onJumpToReply={jumpToMessage}
           // Client-side AES-256-GCM attachments on NIP-17 only (kind 4 can't carry the key).
@@ -1852,7 +1915,7 @@ function NewDMPane({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col safe-area-top">
+    <div className="flex h-full min-h-0 flex-col">
       <header className="h-12 touch:h-[3.25rem] mx-gutter mt-2 sidebar:mt-3 px-2 touch:px-1 touch:[--pad:0.25rem] flex items-center gap-2 shrink-0 clip-panel bg-chrome">
         <Button
           variant="ghost"
@@ -3422,7 +3485,7 @@ export function DMsPage({ pane }: { pane?: "invite" | "nearby" } = {}) {
             />
           ) : (
             // A stale link: the invite was accepted or declined, or hasn't loaded yet.
-            <div className="flex flex-1 flex-col min-h-0 safe-area-top">
+            <div className="flex flex-1 flex-col min-h-0">
               <div className="h-12 mx-gutter mt-2 px-2 touch:px-1 flex items-center shrink-0 sidebar:hidden">
                 <Button
                   variant="ghost"

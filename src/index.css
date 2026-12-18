@@ -363,7 +363,8 @@
    * i.e. after one real layout recorded its size: an estimated row resizes as it
    * scrolls into view and shifts what the reader is looking at. `auto` implies
    * paint containment, which clips at the padding box, so the row reaches up
-   * over the one above for the hover toolbar (MessageRow, `-top-4`) and down
+   * over the one above for the hover toolbar (MessageRow: on a continuation row it
+   * sits wholly above, ~2.25rem tall) and down
    * over the one below for an avatar's Ultra halo; those reaches pass pointers
    * through. The parent is a flex column, so the two negative margins add
    * rather than collapse. The rows stay inert while a modal layer has set
@@ -373,8 +374,8 @@
    */
   .timeline-row {
     contain-intrinsic-size: auto 4rem;
-    padding-top: 1.25rem;
-    margin-top: -1.25rem;
+    padding-top: 2.5rem;
+    margin-top: -2.5rem;
     padding-bottom: 0.5rem;
     margin-bottom: -0.5rem;
     pointer-events: none;
@@ -425,6 +426,24 @@
   }
   .scrollbar-stable::-webkit-scrollbar-button {
     display: none;
+  }
+
+  /*
+   * The desktop app's own title bar (DesktopTitleBar.tsx) covers the top of the
+   * viewport like a phone's status bar, so it is that inset: every pane and
+   * overlay already clears it. Set once at boot, never toggled.
+   */
+  html.desktop-title-bar-on {
+    --safe-area-inset-top: var(--desktop-title-bar-height);
+  }
+  .desktop-title-bar {
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+  /* Beside the native window controls (Window Controls Overlay / traffic lights). */
+  .desktop-title-bar-area {
+    margin-left: env(titlebar-area-x, 0px);
+    width: env(titlebar-area-width, 100%);
   }
 
   /*

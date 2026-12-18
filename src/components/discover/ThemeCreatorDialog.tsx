@@ -1,5 +1,6 @@
-import { Loader2, Palette, Trash2 } from "lucide-react";
+import { Lock, Loader2, Palette, Trash2 } from "lucide-react";
 import { useState } from "react";
+
 
 import { ThemeBackgroundField } from "@/components/ThemeBackgroundField";
 import { ThemeBuilderFields } from "@/components/ThemeBuilderFields";
@@ -19,12 +20,16 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { ChromeDialogContent, Dialog } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { ToastAction } from "@/components/ui/toast";
+import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useCopyNaddrLink } from "@/hooks/useNaddrLink";
+import { useCanSendPrivately, useSendPrivately } from "@/hooks/useSendPrivately";
 import { useTheme } from "@/hooks/useTheme";
 import { useThemeLibrary } from "@/hooks/useThemeLibrary";
 import { toast } from "@/hooks/useToast";
 import { common, FormattedMessage, t, useIntl } from "@/i18n";
 import { claimedThemeFont } from "@/lib/fontLoader";
+import { privateThemeItem } from "@/lib/privateItem";
+import { nowSecs } from "@/lib/relayClock";
 
 import { builderStarterColors, type CoreThemeColors, type ThemeBackground, type ThemeConfig, type ThemeFont } from "@/themes";
 import type { UserTheme } from "@/hooks/useUserThemes";
@@ -72,6 +77,9 @@ function ThemeCreatorForm({ editing, initial, onDone }: { editing?: UserTheme; i
   const [applyToMine, setApplyToMine] = useState(!editing);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const { user } = useCurrentUser();
+  const canSendPrivately = useCanSendPrivately();
+  const stagePrivately = useSendPrivately();
 
   const named = name.trim().length > 0;
   const busy = publishing || uploading || deleting;
@@ -119,6 +127,15 @@ function ThemeCreatorForm({ editing, initial, onDone }: { editing?: UserTheme; i
         { title: config.title },
       ),
     });
+    onDone();
+  };
+
+  /** Stage the unpublished theme in a direct message; it is worn now if asked. */
+  const sendPrivately = () => {
+    if (!canPublish || !user) return;
+    const { config } = ownLook();
+    if (applyToMine) applyCustomTheme(config);
+    stagePrivately(privateThemeItem(config, user.pubkey, nowSecs()));
     onDone();
   };
 
@@ -244,6 +261,12 @@ function ThemeCreatorForm({ editing, initial, onDone }: { editing?: UserTheme; i
           </Button>
         )}
         <p className="text-center text-xs text-muted-foreground">{hint}</p>
+        {!editing && canSendPrivately && (
+          <Button variant="secondary" className="w-full clip-corner-lg" onClick={sendPrivately} disabled={!canPublish}>
+            <Lock className="size-4" />
+            <FormattedMessage id="themeCreatorDialog.sendPrivately" defaultMessage="Send privately instead" />
+          </Button>
+        )}
         {editing && (
           <Button
             variant="ghost"
@@ -256,6 +279,7 @@ function ThemeCreatorForm({ editing, initial, onDone }: { editing?: UserTheme; i
           </Button>
         )}
       </div>
+
 
       {editing && (
         <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>

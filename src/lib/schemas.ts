@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { defaultConfig, HAPTIC_INTENSITIES, REPLY_GESTURES } from "@/contexts/AppContext";
+import { DATA_SAVER_MODES } from "@/lib/dataSaver";
 import { PAYMENT_METHOD_LIST, type PaymentTargetType } from "@/lib/paymentTargets";
 import { MAX_POW_DIFFICULTY } from "@/lib/pow";
 
@@ -181,6 +182,7 @@ export const AppConfigSchema = z.object({
   mutedWords: z.array(z.string()).catch([]),
   exemptFollowsFromMutedWords: z.boolean().catch(defaultConfig.exemptFollowsFromMutedWords),
   showRecentRailDms: z.boolean().catch(defaultConfig.showRecentRailDms),
+  recentRailDmsMode: z.enum(["unread", "all"]).catch(defaultConfig.recentRailDmsMode),
   discoverCuration: z.string().catch(defaultConfig.discoverCuration),
   discoverUnfiltered: z.boolean().catch(defaultConfig.discoverUnfiltered),
   discoverVectorHub: z.boolean().catch(defaultConfig.discoverVectorHub),
@@ -214,6 +216,7 @@ export const AppConfigSchema = z.object({
   meshEnabled: z.boolean().catch(defaultConfig.meshEnabled),
   androidBackLeavesApp: z.boolean().catch(defaultConfig.androidBackLeavesApp),
   hapticIntensity: z.enum(HAPTIC_INTENSITIES).catch(defaultConfig.hapticIntensity),
+  dataSaver: z.enum(DATA_SAVER_MODES).catch(defaultConfig.dataSaver),
 });
 
 // Encrypted NIP-78 settings documents: one kind-30078 per domain, NIP-44 to self
@@ -246,6 +249,7 @@ export const MetadataDocSchema = z.looseObject({
   mutedWords: z.array(z.string()).optional(),
   exemptFollowsFromMutedWords: z.boolean().optional(),
   showRecentRailDms: z.boolean().optional(),
+  recentRailDmsMode: z.enum(["unread", "all"]).optional(),
   discoverCuration: z.string().optional(),
   discoverVectorHub: z.boolean().optional(),
   stripTrackingParams: z.boolean().optional(),

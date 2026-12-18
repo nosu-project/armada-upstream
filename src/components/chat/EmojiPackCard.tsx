@@ -1,4 +1,4 @@
-import { Check, Link2, Loader2, Pencil, Plus, Smile, Trash2 } from "lucide-react";
+import { Check, Link2, Loader2, Lock, Pencil, Plus, Smile, Trash2 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -20,6 +20,7 @@ import {
 import { useAuthor } from "@/hooks/useAuthor";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useNaddrLink } from "@/hooks/useNaddrLink";
+import { useCanSendPrivately, useSendPrivately } from "@/hooks/useSendPrivately";
 import { toast } from "@/hooks/useToast";
 import { getDisplayName } from "@/lib/getDisplayName";
 import { naddrPath } from "@/lib/naddrLink";
@@ -42,6 +43,8 @@ interface EmojiPackCardProps {
   event: NostrRumor;
   /** Show every emoji rather than the first {@link PREVIEW_LIMIT} (the pack's own page). */
   expanded?: boolean;
+  /** Sent privately in a DM: no link to it, and no edit from the message. */
+  privateCopy?: boolean;
   className?: string;
 }
 
@@ -49,7 +52,7 @@ interface EmojiPackCardProps {
  * Preview card for a NIP-30 emoji pack (kind 30030): name, author, preview grid,
  * "Add" (to the kind-10030 list) and a copy of its `/<naddr>` link.
  */
-export function EmojiPackCard({ event, expanded = false, className }: EmojiPackCardProps) {
+export function EmojiPackCard({ event, expanded = false, privateCopy = false, className }: EmojiPackCardProps) {
   const intl = useIntl();
   const { user } = useCurrentUser();
   const author = useAuthor(event.pubkey);
@@ -71,7 +74,10 @@ export function EmojiPackCard({ event, expanded = false, className }: EmojiPackC
   const [editing, setEditing] = useState(false);
   const isOwn = !!user && user.pubkey === event.pubkey;
 
-  const { naddr, copied, copy } = useNaddrLink(event);
+  const canSendPrivately = useCanSendPrivately();
+  const sendPrivately = useSendPrivately();
+  const { naddr: publicNaddr, copied, copy } = useNaddrLink(event);
+  const naddr = privateCopy ? undefined : publicNaddr;
 
   const [expandedLimit, setExpandedLimit] = useState(EXPANDED_STEP);
   const visible = entries.slice(0, expanded ? expandedLimit : PREVIEW_LIMIT);
@@ -151,6 +157,11 @@ export function EmojiPackCard({ event, expanded = false, className }: EmojiPackC
           >
             {isAdded ? (
               <FormattedMessage id="emojiPackCard.added" defaultMessage="Added" />
+            ) : privateCopy ? (
+              <span className="inline-flex items-center gap-0.5">
+                <Lock className="size-2.5" />
+                <FormattedMessage id="emojiPackCard.sentPrivately" defaultMessage="Sent privately" />
+              </span>
             ) : (
               <FormattedMessage id="emojiPackCard.emojiPack" defaultMessage="Emoji pack" />
             )}
@@ -269,7 +280,7 @@ export function EmojiPackCard({ event, expanded = false, className }: EmojiPackC
               )}
             </Button>
           )}
-          {isOwn && identifier && (
+          {isOwn && identifier && !privateCopy && (
             <Button
               variant="secondary"
               className="shrink-0 clip-corner-lg"
@@ -291,8 +302,20 @@ export function EmojiPackCard({ event, expanded = false, className }: EmojiPackC
               {copied ? <Check className="size-4" /> : <Link2 className="size-4" />}
             </Button>
           )}
+          {!privateCopy && canSendPrivately && entries.length > 0 && (
+            <Button
+              variant="secondary"
+              className="shrink-0 clip-corner-lg"
+              onClick={() => sendPrivately(event)}
+              aria-label={intl.formatMessage({ id: "emojiPackCard.sendPrivately", defaultMessage: "Send privately" })}
+              title={intl.formatMessage({ id: "emojiPackCard.sendPrivately", defaultMessage: "Send privately" })}
+            >
+              <Lock className="size-4" />
+            </Button>
+          )}
         </div>
       </div>
+
 
       {editing && (
         <Suspense fallback={null}>
