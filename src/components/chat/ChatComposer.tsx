@@ -88,7 +88,7 @@ import { contentTagsFor, forwardedAttachment, stripUrlsFromText } from "@/lib/fo
 import { IMETA_MEDIA_URL_REGEX, mimeFromExt, modelFormat, modelMimeFromExt, type ModelFormat } from "@/lib/mediaUrls";
 import { MAX_ENCRYPTED_BYTES, deviceInputLimit, keepUserFields, mimeOfPicked } from "@/lib/attachmentLimits";
 import { attachmentExpiration } from "@/lib/blossom";
-import { describeRefusal, uploadFailureReason } from "@/lib/blossomPreflight";
+import { describeRefusal, encryptedUploadFailureReason, uploadFailureReason } from "@/lib/blossomPreflight";
 import { KIND_GROUP_CHAT, relayRejectionMessage } from "@/lib/nip29";
 import { canDecodeImage, makeImageThumb, resizeImage } from "@/lib/resizeImage";
 import { reducedMotion } from "@/lib/reducedMotion";
@@ -339,6 +339,8 @@ interface ChatComposerProps {
    */
   shareLabel?: string;
   shareIconUrl?: string;
+  /** The room's community, named by the icon-less monogram rather than the label. */
+  shareSpaceName?: string;
   /**
    * Send via this callback instead of publishing a NIP-29 kind-9 (DMs, Concord).
    * `tags` carries the content-derived emoji/imeta/mention/reply tags. Hides poll
@@ -760,7 +762,7 @@ function composerDraftKey({ relayUrl, groupId, draftScope }: Pick<ChatComposerPr
   return `${relayUrl}:${groupId}${draftScope ? `:${draftScope}` : ""}`;
 }
 
-function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply, onJumpToReply, sealed = false, onSent, shareLabel, shareIconUrl, sendOverride, canSend, mentionPubkeys, canMentionEveryone = false, mentionRoles, placeholder, draftScope, shareRoute, onOptimisticInsert, onOptimisticSent, onOptimisticFailed, canModerate = false, autoFocus = false, onTyping, onSlashAction, encryptAttachments = false, disappearingTimer, botCommands = false, botDmPeer, recentAuthors, conversationRelays, pollsEnabled = true, onPollSubmit, messageKind = KIND_GROUP_CHAT, onEditLast, layout = "bar", documentEnterSends = false, submitLabel, onCancel }: ChatComposerProps) {
+function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply, onJumpToReply, sealed = false, onSent, shareLabel, shareIconUrl, shareSpaceName, sendOverride, canSend, mentionPubkeys, canMentionEveryone = false, mentionRoles, placeholder, draftScope, shareRoute, onOptimisticInsert, onOptimisticSent, onOptimisticFailed, canModerate = false, autoFocus = false, onTyping, onSlashAction, encryptAttachments = false, disappearingTimer, botCommands = false, botDmPeer, recentAuthors, conversationRelays, pollsEnabled = true, onPollSubmit, messageKind = KIND_GROUP_CHAT, onEditLast, layout = "bar", documentEnterSends = false, submitLabel, onCancel }: ChatComposerProps) {
   const isDocument = layout === "document";
   // Forum posts and comments (the document layout) have no length cap.
   const maxChars = isDocument ? Infinity : MAX_CHARS;
@@ -1491,7 +1493,7 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
         const refusal = await preflightUpload(
           {
             size: uploadableFile.size + (encryptAttachments ? 16 : 0),
-            // The ciphertext is uploaded under the plaintext's type.
+            // The plaintext's: a server refusing octet-stream for ciphertext is sent this type (`uploadToServers`).
             type: uploadableFile.type || mime,
           },
           abort.signal,
@@ -1542,13 +1544,13 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
       let posterUrl: string | undefined;
       if (posterFile) {
         try {
-          posterUrl = (await uploadFile({ file: posterFile, signal: abort.signal, expiration }))[0][1];
+          posterUrl = (await uploadFile({ file: posterFile, signal: abort.signal, expiration, opaque: !!encryption }))[0][1];
         } catch {
           posterUrl = undefined;
         }
       }
 
-      const tags = await uploadFile({ file: uploadableFile, signal: abort.signal, expiration });
+      const tags = await uploadFile({ file: uploadableFile, signal: abort.signal, expiration, opaque: !!encryption });
       const url = tags[0][1];
       // Under the inline-decrypt cap only: past it a render wouldn't download it either.
       if (plainFile.size <= MAX_DECRYPT_BYTES) primeAttachment(url, encryption, plainFile);
@@ -1625,8 +1627,8 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
       if (!abort.signal.aborted) {
         toast({
           title: t({ id: "chatComposer.uploadFailed", defaultMessage: "Upload failed" }),
-          // The server's X-Reason, when given.
-          description: uploadFailureReason(error) ?? t({ id: "chatComposer.uploadFailedDescription", defaultMessage: "Could not upload file." }),
+          // The server's X-Reason, when given; ciphertext refused is almost always the type policy.
+          description: (encryptAttachments ? encryptedUploadFailureReason(error) : uploadFailureReason(error)) ?? t({ id: "chatComposer.uploadFailedDescription", defaultMessage: "Could not upload file." }),
           variant: "destructive",
         });
       }
@@ -1887,7 +1889,7 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
     if (!user) return;
     const route = parseChatRoute(window.location.pathname);
     if (!route) return;
-    recordSent(user.pubkey, roomPath(route), { label: shareLabel, iconUrl: shareIconUrl });
+    recordSent(user.pubkey, roomPath(route), { label: shareLabel, iconUrl: shareIconUrl, space: shareSpaceName });
   });
 
   /** `extraTags` carry routing the text can't express (the `bot` tag); sealed like the rest on Concord. */
@@ -2239,7 +2241,7 @@ function ChatComposerBody({ relayUrl, groupId, messages, replyTo, onCancelReply,
       }
 
       const expiration = encryptAttachments && disappearingTimer ? attachmentExpiration(await disappearingTimer()) : undefined;
-      const uploadTags = await uploadFile({ file, expiration });
+      const uploadTags = await uploadFile({ file, expiration, opaque: !!encryption });
       const audioUrl = uploadTags[0][1];
       primeAttachment(audioUrl, encryption, plainFile);
 
