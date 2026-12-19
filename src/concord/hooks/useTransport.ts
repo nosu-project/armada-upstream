@@ -1,4 +1,4 @@
-import { useCallback, useContext, useMemo, useRef } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -9,11 +9,11 @@ import {
   useSendStatus,
   type ChannelTimelineFocus,
 } from "@/concord/hooks/useChannel";
-import { AppContext } from "@/contexts/AppContext";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useMutedPubkeys } from "@/hooks/useMuteList";
 import { customEmojiReactionTags } from "@/hooks/useReactions";
 import { emojiTags } from "@/concord/lib/emojiSet";
+import { isTextSpanTag } from "@/lib/textSpans/tags";
 import { sealedEmojiFor } from "@/concord/lib/sealedEmoji";
 import { KIND_CALENDAR_RSVP, KIND_COMMENT, KIND_DELETE, KIND_EDIT, KIND_ONCHAIN_ZAP, KIND_POLL, KIND_POLL_VOTE, KIND_REACTION, KIND_ZAP } from "@/concord/lib/kinds";
 import { markReactionDeleted, type OpenedChat } from "@/concord/lib/chat";
@@ -31,6 +31,7 @@ import { sameReactionTallies, setCapped, stableZapsFor, toChatMsg } from "@/comp
 import type { ChatMsg, ChatTransport, MessageCalendar, MessagePoll, MessageReactions, OnchainZapAnnouncement, PollDraft, ReactInput, ReactionTally, ZapPayment } from "@/components/chat/transport";
 import { t } from "@/i18n";
 import { toast } from "@/hooks/useToast";
+import { useAppConfigField } from "@/hooks/useAppConfigField";
 
 /** Stable empties, so memoized rows keep constant props. */
 const EMPTY_TALLIES: ReactionTally[] = [];
@@ -495,8 +496,7 @@ export function useTransport(
 
   // Calendar events also render inline, slotted by announcement time.
   const calendarMsgs = useMemo<ChatMsg[]>(() => calendarEvents.map((c) => c.event as ChatMsg), [calendarEvents]);
-  const appConfig = useContext(AppContext)?.config;
-  const hideSilenced = appConfig?.hideSilencedPosts ?? false;
+  const hideSilenced = useAppConfigField("hideSilencedPosts") ?? false;
   // Clipped to the span the channel has loaded whole, so no row sits beside a
   // silent gap. Threads and member lists keep reading every loaded row.
   const timeline = useMemo<ChatMsg[]>(() => {
@@ -530,7 +530,7 @@ export function useTransport(
   // From the fold, which saw thread replies too (so only ever `has()`, never
   // counted). `undefined` when empty.
   // With folding off, only a community pause and the Roster still collapse rows.
-  const foldSimilar = appConfig?.foldSimilarMessages ?? true;
+  const foldSimilar = useAppConfigField("foldSimilarMessages") ?? true;
   const quarantinedIds = useMemo<ReadonlySet<string> | undefined>(() => {
     const ids = foldSimilar
       ? folded.quarantined
@@ -568,7 +568,9 @@ export function useTransport(
   const editMessage = useCallback(
     async (original: ChatMsg, content: string, emoji: string[][] = []) => {
       const trimmed = content.trim();
-      if (!trimmed || trimmed === original.content.trim()) return;
+      const spans = emoji.filter(isTextSpanTag);
+      const spansSame = JSON.stringify(spans) === JSON.stringify(original.tags.filter(isTextSpanTag));
+      if (!trimmed || (trimmed === original.content.trim() && spansSame)) return;
       await send({
         content: trimmed,
         kind: KIND_EDIT,
@@ -577,8 +579,9 @@ export function useTransport(
         // CORD-08 §2: keep the ORIGINAL's NIP-40 deadline verbatim (`null` = none),
         // or the edit could outlive or change the message's expiry.
         expiration: expirationOf(original.tags) ?? null,
-        // The edited text's emoji, which the fold draws it with (`withEditedEmoji`).
-        extraTags: emoji.filter(([name]) => name === "emoji" || name === "imeta"),
+        // The edited text's emoji, which the fold draws it with (`withEditedEmoji`), and
+        // its colour and time spans, which describe only the edited text.
+        extraTags: [...emoji.filter(([name]) => name === "emoji" || name === "imeta"), ...spans],
       });
     },
     [send],

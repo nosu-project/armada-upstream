@@ -85,7 +85,7 @@ import { PaneCoveredContext, useListShowing } from "@/contexts/PaneCoveredContex
 import { useAppContext } from "@/hooks/useAppContext";
 import { useAuthor } from "@/hooks/useAuthor";
 import { useCall } from "@/hooks/useCall";
-import { useVoiceActivity } from "@/hooks/useVoiceActivity";
+import { useVoiceActivityField } from "@/hooks/useVoiceActivity";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useMuteToggle, useMuteUser, useMutedPubkeys } from "@/hooks/useMuteList";
 import { useMutedWordFilter } from "@/hooks/useMutedWords";
@@ -163,6 +163,9 @@ import { parseProfileImeta, type ProfileImeta } from "@/lib/profileImeta";
 import { UserAvatar } from "@/components/UserAvatar";
 import { useScrollFade } from "@/hooks/useScrollFade";
 import { compactPreview } from "@/lib/compactPreview";
+
+/** A DM composer reads no timeline: one array, so its memo holds. */
+const NO_COMPOSER_MESSAGES: NostrRumor[] = [];
 
 /**
  * Highlight case-insensitive `query` matches in `text`, rendering NIP-30 emoji
@@ -742,7 +745,7 @@ const Conversation = memo(function Conversation({
   const muteStatus = useMuteStatus();
   const { toast } = useToast();
   const { activeCall } = useCall();
-  const { voiceRoomPubkeys } = useVoiceActivity();
+  const voiceRoomPubkeys = useVoiceActivityField("voiceRoomPubkeys");
   const muteUser = useMuteUser();
   const mute = useMuteToggle(peer);
   // NIP-04 has no group form, so the protocol choice is 1:1 only.
@@ -764,10 +767,11 @@ const Conversation = memo(function Conversation({
   const sharedCommunity = useSharedCommunities(requestPeers, isRequest && !group).get(peer);
 
   const { editingId, startEditing, cancelEditing, handleEditSubmit, editLast } = useChatEditing({
-    edit: (original, content) => transport.editMessage?.(original, content),
+    edit: (original, content, tags) => transport.editMessage?.(original, content, tags),
     messages: transport.messages,
     isPending: (id) => transport.sendStatusFor?.(id) !== undefined,
     self: user?.pubkey,
+    textEffects: true,
   });
 
   // Quote-replies are NIP-17 only (kind 4 has no in-band convention).
@@ -996,7 +1000,8 @@ const Conversation = memo(function Conversation({
     return onReadingResumed(stamp);
   }, [messages, latestAt, conversation, markRead, covered]);
 
-  const handleSubmit = useCallback(
+  // Stable: a memoized composer would otherwise re-render with every reply or send change.
+  const handleSubmit = useStableCallback(
     async (text: string, tags: string[][]) => {
       try {
         // Resolves once signed and optimistically rendered; delivery status is
@@ -1026,8 +1031,8 @@ const Conversation = memo(function Conversation({
         throw e;
       }
     },
-    [send, toast, replyTo, legacyAllowed, isRequest, onAccept, pinToPresent],
   );
+  const cancelReply = useCallback(() => setReplyTo(undefined), []);
 
   const handleMute = useCallback(async () => {
     setMuteConfirmOpen(false);
@@ -1574,7 +1579,7 @@ const Conversation = memo(function Conversation({
         <ChatComposer
           relayUrl="dm"
           groupId={conversation}
-          messages={[]}
+          messages={NO_COMPOSER_MESSAGES}
           // From the conversation key, not the location, so the page being left can't claim it.
           shareRoute={chatRoute({ kind: "dm", peer: dmRouteParam(conversation) })}
           // A DM's recipient IS the bot, so invocations send untagged.
@@ -1585,7 +1590,8 @@ const Conversation = memo(function Conversation({
           replyTo={replyTo}
           sealed
           carriesPrivateItems
-          onCancelReply={() => setReplyTo(undefined)}
+          textEffects
+          onCancelReply={cancelReply}
           onJumpToReply={jumpToMessage}
           // Client-side AES-256-GCM attachments on NIP-17 only (kind 4 can't carry the key).
           encryptAttachments={dm17Enabled}

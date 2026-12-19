@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { AppConfigSchema } from "@/lib/schemas";
+import { AppConfigGetterContext, AppConfigUpdateContext, pickRowConfig, RowConfigContext, type RowConfig } from "@/contexts/AppConfigStore";
 import { AppContext, defaultConfig, type AppConfig } from "@/contexts/AppContext";
 import {
   accountScopedKey,
@@ -20,6 +21,8 @@ import { setPowDifficulty } from "@/lib/pow";
 import { setDataSaverMode } from "@/lib/dataSaver";
 import { setHapticIntensity } from "@/lib/haptics";
 import { useThemePreview } from "@/lib/themePreview";
+import { TextInkContext } from "@/contexts/TextInkContext";
+import { inkOf } from "@/lib/textSpans/paint";
 import { hslStringToHex, isDarkTheme } from "@/lib/colorUtils";
 import { applyPaneWidth } from "@/lib/paneWidth";
 import { isIosApp } from "@/lib/platform";
@@ -59,6 +62,19 @@ function deserializeConfig(raw: string): AppConfig {
   }
 
   return result as unknown as AppConfig;
+}
+
+const SCHEME_QUERY = "(prefers-color-scheme: dark)";
+
+function subscribeSystemScheme(onChange: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) return () => {};
+  const mq = window.matchMedia(SCHEME_QUERY);
+  mq.addEventListener?.("change", onChange);
+  return () => mq.removeEventListener?.("change", onChange);
+}
+
+function systemSchemeDark(): boolean {
+  return typeof window === "undefined" || !window.matchMedia ? true : window.matchMedia(SCHEME_QUERY).matches;
 }
 
 function activeColors(config: AppConfig): CoreThemeColors {
@@ -148,6 +164,12 @@ export function AppProvider({ storageKey, children }: AppProviderProps) {
   );
   useApplyTheme(paintedConfig);
 
+  // Coloured message text reads against the theme actually painted, following the OS
+  // scheme while the theme is "system".
+  useSyncExternalStore(subscribeSystemScheme, systemSchemeDark, () => true);
+  const { background: inkBackground, text: inkText } = activeColors(paintedConfig);
+  const ink = useMemo(() => inkOf({ background: inkBackground, text: inkText }), [inkBackground, inkText]);
+
   // A layout effect runs ahead of every passive one, where publishes start.
   useLayoutEffect(() => {
     setPowDifficulty(config.powDifficulty);
@@ -187,12 +209,36 @@ export function AppProvider({ storageKey, children }: AppProviderProps) {
     [config, setConfig],
   );
 
+  // What per-row readers (`useAppConfigField`) see: replaced only when a row field changes.
+  const rowConfigRef = useRef<RowConfig | undefined>(undefined);
+  const rowConfig = pickRowConfig(value.config, rowConfigRef.current);
+  useLayoutEffect(() => {
+    rowConfigRef.current = rowConfig;
+  }, [rowConfig]);
+  // Through a ref, so a re-scoped `setConfig` (account switch) is still the one called.
+  const setConfigRef = useRef(setConfig);
+  useLayoutEffect(() => {
+    setConfigRef.current = setConfig;
+  }, [setConfig]);
+  const [update] = useState(() => (updater: (current: AppConfig) => AppConfig) => setConfigRef.current(updater));
+  const configRef = useRef(value.config);
+  useLayoutEffect(() => {
+    configRef.current = value.config;
+  }, [value.config]);
+  const [getConfig] = useState(() => () => configRef.current);
+
   return (
     <AppContext.Provider value={value}>
-      <ThemeBackgroundSync config={paintedConfig} />
-      <ThemeFontSync config={paintedConfig} />
-      <PaneWidthSync config={config} />
-      {children}
+      <AppConfigUpdateContext.Provider value={update}>
+      <AppConfigGetterContext.Provider value={getConfig}>
+        <RowConfigContext.Provider value={rowConfig}>
+          <ThemeBackgroundSync config={paintedConfig} />
+          <ThemeFontSync config={paintedConfig} />
+          <PaneWidthSync config={config} />
+          <TextInkContext.Provider value={ink}>{children}</TextInkContext.Provider>
+        </RowConfigContext.Provider>
+      </AppConfigGetterContext.Provider>
+      </AppConfigUpdateContext.Provider>
     </AppContext.Provider>
   );
 }
