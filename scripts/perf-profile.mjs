@@ -150,7 +150,7 @@ const OUT = resolve(root, "perf-reports");
 /** Messages in the seeded community's #general. */
 const CONCORD_BIG = 3000;
 
-const LIVE = ["live-switch", "live-boot", "live-idle", "live-open-touch", "account-hop", "account-storage"];
+const LIVE = ["live-switch", "live-boot", "live-idle", "live-open-touch", "live-export", "account-hop", "account-storage", "store-fill", "store-seed", "store-boot"];
 const wants = (name) => (ONLY.length === 0 && !LIVE.includes(name)) || ONLY.includes(name);
 
 // ─── Build + serve ──────────────────────────────────────────────────────────
@@ -200,8 +200,7 @@ async function waitForServer() {
 
 const nowSec = Math.floor(Date.now() / 1000);
 
-function person(name) {
-  const sk = generateSecretKey();
+function person(name, sk = generateSecretKey()) {
   const pubkey = getPublicKey(sk);
   return { sk, pubkey, npub: nip19.npubEncode(pubkey), name };
 }
@@ -226,8 +225,8 @@ const LINES = [
  * ~90 days), the rest a handful each. Every conversation has a message from me
  * so it lands in the inbox, not the request tier.
  */
-function buildWorld({ peers: peerCount = 40, bigThread = 3000, small = 12 } = {}) {
-  const me = person("perf-me");
+function buildWorld({ peers: peerCount = 40, bigThread = 3000, small = 12, meSk } = {}) {
+  const me = person("perf-me", meSk);
   const peers = Array.from({ length: peerCount }, (_, i) => person(`peer${i}`));
   const profiles = [me, ...peers].map((p) => {
     const content = JSON.stringify({ name: p.name, about: `about ${p.name}` });
@@ -270,13 +269,113 @@ function buildWorld({ peers: peerCount = 40, bigThread = 3000, small = 12 } = {}
 // reloads instead, which is also what a cold start is.
 // `--enable-precise-memory-info`: without it `performance.memory` is bucketed
 // and cached, and the in-app heap samples read as a flat line.
-const browser = await chromium.launch({
-  args: [...(process.env.ARMADA_E2E_SINGLE_PROCESS ? ["--single-process"] : []), "--enable-precise-memory-info"],
-});
+const browserArgs = [...(process.env.ARMADA_E2E_SINGLE_PROCESS ? ["--single-process"] : []), "--enable-precise-memory-info"];
 // No service worker: chrome-headless-shell has no BadgeService binder, and the
 // worker's `clearAppBadge()` gets the renderer killed for a bad IPC message.
-const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, baseURL: ORIGIN, serviceWorkers: "block" });
-const page = await context.newPage();
+const contextOpts = { viewport: { width: 1280, height: 800 }, baseURL: ORIGIN, serviceWorkers: "block" };
+/**
+ * `--user-data <dir>`: a persistent profile, so IndexedDB and localStorage outlive
+ * the run (`store-fill` fills it, `store-boot` measures a copy of it).
+ */
+const USER_DATA = opt("user-data", "");
+const persistent = USER_DATA ? await chromium.launchPersistentContext(resolve(USER_DATA), { ...contextOpts, args: browserArgs }) : undefined;
+const browser = persistent ? { close: () => persistent.close() } : await chromium.launch({ args: browserArgs });
+const context = persistent ?? (await browser.newContext(contextOpts));
+const page = persistent?.pages()[0] ?? (await context.newPage());
+/** `--console-log <regex>`: console lines matching it (workers' included), timestamped, into `console.log`. */
+const consoleRe = opt("console-log", "") ? new RegExp(opt("console-log", "")) : undefined;
+const consoleLines = [];
+if (consoleRe) {
+  const t0 = Date.now();
+  page.on("console", (m) => {
+    const text = m.text();
+    if (consoleRe.test(text)) consoleLines.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${text}`);
+  });
+  process.on("exit", () => writeFileSync(resolve(OUT, "console.log"), consoleLines.join("\n") + "\n"));
+}
+// Every long task since the document started, for boots measured from navigation.
+await page.addInitScript(() => {
+  window.__perfLongTasks = [];
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) window.__perfLongTasks.push(Math.round(e.duration));
+    }).observe({ type: "longtask", buffered: true });
+  } catch { /* unsupported */ }
+});
+
+/**
+ * `--req-log`: every REQ off the page's sockets with what it brought back, and
+ * how much of that this run had already received (before a reload included),
+ * so a read that re-downloads stored history shows as such. `reqLog.phase` names
+ * the slice the rows are filed under.
+ */
+const reqLog = { phase: "start", seen: new Map(), rows: new Map() };
+if (flag("req-log")) {
+  page.on("websocket", (ws) => {
+    const host = new URL(ws.url()).host;
+    const subs = new Map();
+    ws.on("framesent", ({ payload }) => {
+      if (typeof payload !== "string" || !payload.startsWith('["REQ"')) return;
+      try {
+        const [, id, ...filters] = JSON.parse(payload);
+        const shape = filters
+          .map((f) => {
+            const parts = [];
+            for (const [k, v] of Object.entries(f)) {
+              if (k === "kinds") parts.push(`kinds:${v.join(",")}`);
+              else if (Array.isArray(v)) parts.push(`${k}×${v.length}`);
+              else if (k === "limit") parts.push(`limit=${v}`);
+              else parts.push(k);
+            }
+            return `{${parts.join(" ")}}`;
+          })
+          .join(" ");
+        const authors = filters.flatMap((f) => f.authors ?? []).map((a) => a.slice(0, 8)).join(",");
+        subs.set(id, { key: `${reqLog.phase}|${shape}`, authors });
+        const row = reqLog.rows.get(`${reqLog.phase}|${shape}`) ?? { phase: reqLog.phase, shape, reqs: 0, events: 0, again: 0, dup: 0, bytes: 0, againBytes: 0, hosts: new Set(), authors: new Map() };
+        row.reqs++;
+        row.hosts.add(host);
+        row.authors.set(authors, (row.authors.get(authors) ?? 0) + 1);
+        reqLog.rows.set(`${reqLog.phase}|${shape}`, row);
+      } catch { /* ignore */ }
+    });
+    ws.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string" || !payload.startsWith('["EVENT"')) return;
+      try {
+        const [, id, ev] = JSON.parse(payload);
+        const sub = subs.get(id);
+        const row = sub && reqLog.rows.get(sub.key);
+        if (!row) return;
+        row.events++;
+        row.bytes += payload.length;
+        // `again`: received in an earlier phase (stored history read anew); `dup`: this phase, another relay or read.
+        const at = reqLog.seen.get(ev.id);
+        if (at !== undefined && at !== reqLog.phase) {
+          row.again++;
+          row.againBytes += payload.length;
+        } else if (at !== undefined) row.dup++;
+        if (at === undefined) reqLog.seen.set(ev.id, reqLog.phase);
+      } catch { /* ignore */ }
+    });
+  });
+}
+/** The req log's rows for `phase`, biggest first, as plain JSON. */
+function reqLogRows(phase) {
+  return [...reqLog.rows.values()]
+    .filter((r) => r.phase === phase)
+    .sort((a, b) => b.bytes - a.bytes)
+    .map((r) => ({
+      shape: r.shape,
+      reqs: r.reqs,
+      events: r.events,
+      again: r.again,
+      dup: r.dup,
+      KB: Math.round(r.bytes / 1024),
+      againKB: Math.round(r.againBytes / 1024),
+      hosts: [...r.hosts],
+      topAuthors: [...r.authors].sort((a, b) => b[1] - a[1]).slice(0, 6),
+    }));
+}
 // `--reduced-motion`: the OS setting; `--app-reduce-motion`: the app's own switch.
 if (flag("reduced-motion")) await page.emulateMedia({ reducedMotion: "reduce" });
 if (flag("app-reduce-motion")) await context.addInitScript(() => localStorage.setItem("armada:reduce-motion", "1"));
@@ -1186,7 +1285,27 @@ function storageByPrefix() {
 
 
 await waitForServer();
-const world = buildWorld();
+/**
+ * `--account <file>`: the throwaway account's secret key (hex), made on first use, so
+ * a persistent profile is opened as the account that filled it. Never a real key.
+ */
+const ACCOUNT_FILE = opt("account", "");
+let accountSk;
+if (ACCOUNT_FILE) {
+  let skHex;
+  try { skHex = readFileSync(ACCOUNT_FILE, "utf8").trim(); } catch { /* made below */ }
+  if (!skHex) {
+    skHex = Buffer.from(generateSecretKey()).toString("hex");
+    writeFileSync(ACCOUNT_FILE, skHex + "\n", { mode: 0o600 });
+  }
+  accountSk = Uint8Array.from(Buffer.from(skHex, "hex"));
+}
+const world = buildWorld({ meSk: accountSk });
+/** A persistent profile seeds its DMs once; later runs open what is there. */
+const STORE_MARK = USER_DATA ? resolve(USER_DATA, "armada-perf-store.json") : "";
+const storeMark = () => {
+  try { return JSON.parse(readFileSync(STORE_MARK, "utf8")); } catch { return undefined; }
+};
 const big = world.peers[0];
 
 const lastBig = `${LINES[(3000 - 1) % LINES.length]} (#2999)`;
@@ -1332,10 +1451,15 @@ try {
   // Seed through the production writers, on the app's own origin.
   await page.goto("/e2e/screenshotSeed.html");
   await login(world.me);
-  await page.waitForFunction(() => Boolean(window.__armadaSeed), null, { timeout: 60_000 });
-  const seedStart = Date.now();
-  await page.evaluate((p) => window.__armadaSeed(p), world.payload);
-  console.log(`\nseeded ${world.payload.messages.length} DMs across ${world.peers.length} conversations in ${Date.now() - seedStart}ms`);
+  if (USER_DATA && storeMark()) {
+    console.log(`\nopening the stored profile ${USER_DATA} (seeded ${storeMark().seededAt})`);
+  } else {
+    await page.waitForFunction(() => Boolean(window.__armadaSeed), null, { timeout: 60_000 });
+    const seedStart = Date.now();
+    await page.evaluate((p) => window.__armadaSeed(p), world.payload);
+    console.log(`\nseeded ${world.payload.messages.length} DMs across ${world.peers.length} conversations in ${Date.now() - seedStart}ms`);
+    if (USER_DATA) writeFileSync(STORE_MARK, JSON.stringify({ seededAt: new Date().toISOString(), communities: [] }));
+  }
 
   if (wants("boot") || wants("idle-thread") || wants("scroll")) {
     console.log("\n▶ boot (cold load into the big thread)");
@@ -2425,7 +2549,7 @@ try {
     await login(world.me);
   }
 
-  if (LIVE.some(wants)) {
+  if (LIVE.filter((n) => !n.startsWith("store-")).some(wants)) {
     if (!INVITE) {
       console.log("\n▶ live-switch skipped: pass --invite <url>");
     } else {
@@ -2549,6 +2673,7 @@ try {
         const bootMark = errors.length;
         const a2 = await metrics(cdp);
         const t2 = Date.now();
+        reqLog.phase = "boot";
         const { hot: bootHot } = await cpuProfile("live-boot", async () => {
           await page.goto(communityPath);
           await perfReady(page);
@@ -2562,8 +2687,15 @@ try {
           hot: bootHot,
           cost: cost(b2.TaskDuration < a2.TaskDuration ? zero : a2, b2, (Date.now() - t2) / 1000),
           errors: errorsSince(bootMark),
+          ...(flag("req-log") ? { reqLog: { before: reqLogRows("start"), boot: reqLogRows("boot") } } : {}),
           report: await report(page),
         });
+        if (flag("req-log")) {
+          console.log("  boot REQs by shape (again = received before the reload, dup = twice in the boot):");
+          for (const r of reqLogRows("boot").slice(0, 12)) {
+            console.log(`    ${r.KB} KB (${r.againKB} KB again) ${r.reqs} REQ ${r.events} ev, ${r.again} again ${r.dup} dup  ${r.shape}  authors ${JSON.stringify(r.topAuthors.slice(0, 3))}`);
+          }
+        }
       }
 
       if (wants("live-open-touch")) {
@@ -2595,7 +2727,309 @@ try {
         });
         save("live-idle", { hot: idleHot, idle, errors: errorsSince(idleMark), report: await report(page) });
       }
+
+      if (wants("live-export")) {
+        // The history export (verify & export, all of it, images embedded, downloaded),
+        // and whether the app is as fast after it: the same measurements before, after,
+        // and after a reload, since the export writes the whole history to the store.
+        console.log("▶ live-export (measure, export the whole history, measure again)");
+        const exportMark = errors.length;
+        const exportIdleSec = Number(opt("export-idle", "60"));
+        const hopRounds = Number(opt("export-hops", "3"));
+        // `--export-channels <idHex,…>`: the channels hopped between (the sidebar's rows are not links).
+        const channelPaths = async () =>
+          opt("export-channels", "").split(",").filter(Boolean).map((id) => `${communityPath}/${id}`);
+        const measure = async (label) => {
+          console.log(`  [${label}] idle ${exportIdleSec}s, switch-ins, channel hops`);
+          await softNavigate(page, communityPath);
+          await page.waitForTimeout(5000);
+          const idle = await measureIdle(page, cdp, exportIdleSec);
+          const switchInMs = [];
+          for (let round = 0; round < 4; round++) {
+            await softNavigate(page, "/dm");
+            await page.waitForTimeout(1500);
+            switchInMs.push(
+              await page.evaluate(
+                (path) =>
+                  new Promise((done) => {
+                    const start = performance.now();
+                    history.pushState({}, "", path);
+                    dispatchEvent(new PopStateEvent("popstate"));
+                    const check = () => {
+                      if (document.querySelector("main [data-scroll-anchor]")) done(Math.round(performance.now() - start));
+                      else if (performance.now() - start > 15_000) done(-1);
+                      else requestAnimationFrame(check);
+                    };
+                    requestAnimationFrame(check);
+                  }),
+                communityPath,
+              ),
+            );
+            await page.waitForTimeout(2000);
+          }
+          const paths = await channelPaths();
+          // Main-thread ms per hop, to the page going quiet (a fixed 1.5 s window each).
+          const hopMs = [];
+          const a = await metrics(cdp);
+          const t = Date.now();
+          for (let round = 0; round < hopRounds; round++) {
+            for (const p of paths) {
+              const before = (await metrics(cdp)).TaskDuration;
+              await softNavigate(page, p);
+              await page.waitForTimeout(1500);
+              hopMs.push(Math.round(((await metrics(cdp)).TaskDuration - before) * 1000));
+            }
+          }
+          const hops = cost(a, await metrics(cdp), (Date.now() - t) / 1000);
+          const sorted = [...hopMs].sort((x, y) => x - y);
+          const out = {
+            idle,
+            switchInMs,
+            channels: paths.length,
+            hopMs,
+            hopMedianMs: sorted[Math.floor(sorted.length / 2)] ?? null,
+            hopMaxMs: sorted.at(-1) ?? null,
+            hops,
+            heapFloorMB: await heapFloorMB(cdp),
+          };
+          console.log(
+            `  [${label}] idle cpu ${idle.cpuPct}%  switch-in ${switchInMs.join("/")} ms  hop median ${out.hopMedianMs} ms max ${out.hopMaxMs} ms  heap floor ${out.heapFloorMB} MB  dom ${hops.domNodes}  listeners ${hops.listeners}`,
+          );
+          return out;
+        };
+
+        const before = await measure("before");
+
+        await softNavigate(page, `${communityPath}/history`);
+        const runBtn = page.getByRole("button", { name: /run audit/i });
+        if (!(await until(page, () => runBtn.isEnabled(), 120_000))) throw new Error("Run audit never enabled");
+        await page.getByRole("button", { name: /^all$/i }).click();
+        const ea = await metrics(cdp);
+        const et = Date.now();
+        await runBtn.click();
+        const dl = page.getByRole("button", { name: /download html/i });
+        const exportMaxMin = Number(opt("export-max-min", "20"));
+        // The view's progress line, every 30 s, so a stall shows where it is.
+        let lastLog = 0;
+        const finished = await until(page, async () => {
+          if (Date.now() - lastLog > 30_000) {
+            lastLog = Date.now();
+            const line = await page.locator("[data-slot], div").filter({ has: page.locator(".animate-spin") }).last().textContent().catch(() => "");
+            const m = await metrics(cdp);
+            console.log(`    ${Math.round((Date.now() - et) / 1000)}s  ${(line ?? "").trim().slice(0, 120)}  heap ${Math.round(m.JSHeapUsedSize / 1048576)} MB`);
+          }
+          return dl.isVisible();
+        }, exportMaxMin * 60_000);
+        if (!finished) {
+          save("live-export", { before, export: { stalledAfterSec: (Date.now() - et) / 1000 }, errors: errorsSince(exportMark), report: await report(page) });
+          throw new Error("export never finished");
+        }
+        const auditSec = (Date.now() - et) / 1000;
+        const ready = await page.locator("text=/ready to export/").first().textContent().catch(() => "");
+        const download = page.waitForEvent("download", { timeout: 120_000 }).catch(() => undefined);
+        const dt = Date.now();
+        await dl.click();
+        const file = await download;
+        const downloadSec = (Date.now() - dt) / 1000;
+        let bytes;
+        if (file) {
+          const path = resolve(OUT, "live-export.html");
+          await file.saveAs(path).catch(() => undefined);
+          try { bytes = readFileSync(path).length; } catch { /* ignore */ }
+        }
+        const exportCost = cost(ea, await metrics(cdp), (Date.now() - et) / 1000);
+        const heapWithResult = await heapFloorMB(cdp);
+        console.log(`  export: ${ready?.trim()} in ${Math.round(auditSec)}s, download ${downloadSec.toFixed(1)}s, ${bytes ?? "?"} bytes, heap floor with the result open ${heapWithResult} MB`);
+        // Closed the way a user closes it.
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(1000);
+        if (new URL(page.url()).pathname.endsWith("/history")) await softNavigate(page, communityPath);
+        await page.waitForTimeout(5000);
+
+        const after = await measure("after");
+
+        await page.goto(communityPath);
+        await perfReady(page);
+        await page.waitForTimeout(30_000);
+        const reloaded = await measure("after reload");
+
+        save("live-export", {
+          export: { ready, auditSec, downloadSec, bytes, cost: exportCost, heapFloorWithResultMB: heapWithResult },
+          before,
+          after,
+          reloaded,
+          errors: errorsSince(exportMark),
+          report: await report(page),
+        });
+      }
     }
+  }
+
+  /** IndexedDB/Cache usage and the size of localStorage, for a populated profile. */
+  const storageSize = () =>
+    page.evaluate(async () => {
+      const est = await navigator.storage.estimate().catch(() => ({}));
+      let lsChars = 0;
+      const lsTop = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const n = k.length + (localStorage.getItem(k) ?? "").length;
+        lsChars += n;
+        lsTop.push([k.replace(/[0-9a-f]{16,}/g, "…"), n]);
+      }
+      lsTop.sort((a, b) => b[1] - a[1]);
+      return {
+        usageMB: Math.round(((est.usage ?? 0) / 1048576) * 10) / 10,
+        byType: Object.fromEntries(Object.entries(est.usageDetails ?? {}).map(([k, v]) => [k, Math.round((v / 1048576) * 10) / 10])),
+        localStorageKB: Math.round(lsChars * 2 / 1024),
+        localStorageKeys: localStorage.length,
+        localStorageTop: lsTop.slice(0, 8),
+      };
+    });
+
+  if (wants("store-fill")) {
+    // A profile that has lived a while: joins the invites, opens each community, then
+    // stays while the background history walks fill the store (--fill-min, 20).
+    if (!USER_DATA) throw new Error("store-fill needs --user-data <dir>");
+    const mark = storeMark() ?? { communities: [] };
+    const invites = [INVITE, ...(opt("more-invites", "") ? readFileSync(opt("more-invites", ""), "utf8").split("\n") : [])]
+      .map((l) => l.trim())
+      .filter(Boolean);
+    console.log(`\n▶ store-fill (${invites.length} invites, ${opt("fill-min", "20")} min)`);
+    for (const url of invites) {
+      const invite = new URL(url);
+      if (mark.communities.some((c) => c.invitePath === invite.pathname)) continue;
+      try {
+        await page.goto(invite.pathname + invite.hash);
+        const accept = page.getByRole("button", { name: /accept invite/i });
+        if (!(await until(page, () => accept.isVisible(), 90_000))) throw new Error("no Accept");
+        await accept.click();
+        if (!(await until(page, async () => /^\/c\/[^/]+/.test(new URL(page.url()).pathname), 90_000))) throw new Error("join never landed");
+        mark.communities.push({ invitePath: invite.pathname, path: new URL(page.url()).pathname.match(/^\/c\/[^/]+/)[0] });
+        writeFileSync(STORE_MARK, JSON.stringify(mark));
+        console.log(`  joined ${mark.communities.at(-1).path.slice(0, 14)}…`);
+      } catch (e) {
+        console.log(`  skipped an invite: ${e.message}`);
+      }
+    }
+    // Joined by an earlier run: the communities this profile holds, by their stored icons.
+    if (mark.communities.length === 0) {
+      const ids = await page.evaluate(() => [...new Set(Object.keys(localStorage).map((k) => k.match(/^armada:c2icon:v2:([0-9a-f]{64})/)?.[1]).filter(Boolean))]);
+      mark.communities = ids.map((id) => ({ invitePath: "", path: `/c/${id}` }));
+      writeFileSync(STORE_MARK, JSON.stringify(mark));
+      console.log(`  recovered ${ids.length} joined communities from the profile`);
+    }
+    for (const c of mark.communities) {
+      await softNavigate(page, c.path);
+      await page.waitForTimeout(20_000);
+    }
+    if (mark.communities[0]) await softNavigate(page, mark.communities[0].path);
+    const fillMin = Number(opt("fill-min", "20"));
+    for (let m = 0; m < fillMin; m += 5) {
+      await page.waitForTimeout(Math.min(5, fillMin - m) * 60_000);
+      console.log(`  ${Math.min(m + 5, fillMin)} min: ${JSON.stringify(await storageSize())}`);
+    }
+    mark.filledAt = new Date().toISOString();
+    writeFileSync(STORE_MARK, JSON.stringify(mark));
+    save("store-fill", { communities: mark.communities.length, storage: await storageSize(), errors: errors.slice(-20) });
+  }
+
+  if (wants("store-seed")) {
+    // A large store without the network: --seed-communities seeded communities of
+    // --seed-messages in #general and a quarter of that in each of seven more channels.
+    if (!USER_DATA) throw new Error("store-seed needs --user-data <dir>");
+    const mark = storeMark() ?? { communities: [] };
+    const k = Number(opt("seed-communities", "10"));
+    const n = Number(opt("seed-messages", "20000"));
+    console.log(`\n▶ store-seed (${k} communities × ${n} + 7×${Math.round(n / 4)} messages)`);
+    await page.goto("/e2e/concordSeed.html");
+    await page.waitForFunction(() => Boolean(window.__armadaSeedConcord), null, { timeout: 60_000 });
+    for (let i = 0; i < k; i++) {
+      const at = Date.now();
+      const seeded = await page.evaluate((p) => window.__armadaSeedConcord(p), {
+        sk: Buffer.from(world.me.sk).toString("hex"),
+        others: world.peers.slice(0, 30).map((p) => p.pubkey),
+        channelSizes: [n, ...Array(7).fill(Math.round(n / 4))],
+        lines: LINES,
+        appendMembership: true,
+      });
+      mark.communities.push({ invitePath: "", path: `/c/${seeded.communityId}`, seeded: n });
+      writeFileSync(STORE_MARK, JSON.stringify(mark));
+      console.log(`  community ${i + 1}/${k} in ${Math.round((Date.now() - at) / 1000)} s`);
+    }
+    save("store-seed", { communities: mark.communities.length, storage: await storageSize() });
+  }
+
+  if (wants("store-boot")) {
+    // A populated profile reopened: reload into its first community, then hop the rail.
+    // `--offline` answers every REQ as an empty relay, so only the local store is measured.
+    const mark = storeMark();
+    if (!mark?.communities?.length) throw new Error("store-boot needs a profile store-fill made (--user-data)");
+    console.log(`\n▶ store-boot (${mark.communities.length} communities${flag("offline") ? ", offline" : ""})`);
+    const bootMark = errors.length;
+    if (flag("offline")) answerLocally = true;
+    const storage = await storageSize();
+    console.log(`  storage: ${JSON.stringify(storage)}`);
+    const paths = mark.communities.map((c) => c.path);
+    const firstRowMs = async () =>
+      page.evaluate(() => new Promise((done) => {
+        const check = () => {
+          if (document.querySelector("main [data-scroll-anchor]")) done(Math.round(performance.now()));
+          else if (performance.now() > 60_000) done(-1);
+          else requestAnimationFrame(check);
+        };
+        check();
+      }));
+    const boots = [];
+    const { hot: bootHot } = await cpuProfile("store-boot", async () => {
+    for (let i = 0; i < Number(opt("boots", "3")); i++) {
+      consoleLines.push(`== boot ${i}`);
+      await page.goto(paths[0]);
+      const rowAt = await firstRowMs();
+      if (i === 0) await page.screenshot({ path: resolve(OUT, "store-boot.png") }).catch(() => undefined);
+      await page.waitForTimeout(60_000 - Math.max(0, rowAt));
+      const m = await metrics(cdp);
+      const zero = Object.fromEntries(Object.keys(m).map((k) => [k, 0]));
+      const lt = await page.evaluate(() => window.__perfLongTasks ?? []);
+      const boot = {
+        firstRowMs: rowAt,
+        cost60s: cost(zero, m, 60),
+        longTasks: lt.length,
+        longTaskMs: lt.reduce((a, b) => a + b, 0),
+        longestMs: Math.max(0, ...lt),
+        topStorage: (await report(page)).runtime?.topStorage ?? (await report(page)).boot?.aggregates?.slice(0, 8),
+      };
+      boots.push(boot);
+      console.log(`  boot ${i}: first row ${rowAt} ms, cpu ${boot.cost60s.cpuPct}% of 60 s, ${boot.longTasks} long tasks (${boot.longTaskMs} ms, longest ${boot.longestMs})`);
+    }
+    });
+    const switchInMs = [];
+    for (let round = 0; round < 2; round++) {
+      for (const p of paths.slice(1, 7).concat(paths[0])) {
+        consoleLines.push(`== switch to ${p.slice(3, 11)}`);
+        switchInMs.push(await page.evaluate((path) => new Promise((done) => {
+          const start = performance.now();
+          const before = document.querySelector("main [data-scroll-anchor]");
+          history.pushState({}, "", path);
+          dispatchEvent(new PopStateEvent("popstate"));
+          const check = () => {
+            const row = document.querySelector("main [data-scroll-anchor]");
+            if (row && row !== before) done(Math.round(performance.now() - start));
+            else if (performance.now() - start > 15_000) done(-1);
+            else requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        }), p));
+        await page.waitForTimeout(2000);
+      }
+    }
+    const sorted = [...switchInMs].filter((x) => x >= 0).sort((a, b) => a - b);
+    console.log(`  switch-in median ${sorted[Math.floor(sorted.length / 2)]} ms, max ${sorted.at(-1)} ms (${switchInMs.join("/")})`);
+    await softNavigate(page, paths[0]);
+    await page.waitForTimeout(5000);
+    const idle = await measureIdle(page, cdp, Number(opt("idle", "60")));
+    console.log(`  idle cpu ${idle.cpuPct}%, heap floor ${idle.heapFloorMB} MB, dom ${idle.domNodes}`);
+    save("store-boot", { storage, boots, hot: bootHot, switchInMs, idle, errors: errorsSince(bootMark), report: await report(page) });
   }
 
   if (wants("discover")) {
