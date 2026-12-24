@@ -4,32 +4,33 @@ import { useMemo } from "react";
 
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useEventStore } from "@/hooks/useEventStore";
+import { withoutDeleted } from "@/hooks/useGroupDeletes";
 import { useMutedPubkeys } from "@/hooks/useMuteList";
-import { channelReadKey, useReadState } from "@/hooks/useReadState";
+import { useReadState } from "@/hooks/useReadState";
 import { BUZZ_UNREAD_KINDS } from "@/buzz/kinds";
-import { KIND_COMMENT, KIND_GROUP_CHAT } from "@/lib/nip29";
+import { KIND_COMMENT, KIND_DELETE_EVENT, NIP29_TIMELINE_KINDS } from "@/lib/nip29";
+import { nip29ReadStamp } from "@/lib/nip29Read";
+import { nip29AddressedTo, nip29ThreadRootOf } from "@/lib/nip29Threads";
 import { useWireScopes } from "@/wire/useWireScopes";
 
 import type { NostrRumor } from "@/lib/nostrRumor";
-
-/** NIP-88 poll kind — counts as inbox activity like chat does. */
-const KIND_POLL = 1068;
+import type { NostrFilter } from "@nostrify/nostrify";
 
 /**
- * Kinds that can @-mention you in a group: NIP-29 chat, polls, NIP-22 comments, and the Buzz
+ * Kinds that can @-mention you in a group: NIP-29 chat, threads, polls, NIP-22 comments, and the Buzz
  * "new content" set.
  */
 const MENTION_KINDS = [
-  ...new Set([KIND_GROUP_CHAT, KIND_POLL, KIND_COMMENT, ...BUZZ_UNREAD_KINDS]),
+  ...new Set([...NIP29_TIMELINE_KINDS, KIND_COMMENT, ...BUZZ_UNREAD_KINDS]),
 ];
 
 const SCAN_LIMIT = 200;
 
 export interface InboxItem {
   event: NostrRumor;
-  /** The group (`h` tag) the event belongs to. */
+  /** The group (`h` tag) the event belongs to; "" for a comment on a thread in none. */
   groupId: string;
-  /** Not yet read past in its channel. */
+  /** Not yet read past in its channel or its thread. */
   unread: boolean;
 }
 
@@ -38,6 +39,7 @@ export interface RelayInbox {
   unreadCount: number;
 }
 
+const NO_ADMINS: ReadonlySet<string> = new Set();
 const EMPTY: RelayInbox = { items: [], unreadCount: 0 };
 
 /**
@@ -67,22 +69,26 @@ export function useRelayInbox(
     queryFn: async ({ signal }) => {
       const store = await eventStore;
       const ids = idsKey ? idsKey.split(",") : [];
-      const cached = await store.query([
-        { kinds: MENTION_KINDS, "#p": [user!.pubkey], "#h": ids, limit: SCAN_LIMIT },
+      const mine: NostrFilter[] = [
+        { kinds: MENTION_KINDS, "#p": [user!.pubkey], limit: SCAN_LIMIT },
+        // Nostrord names a thread's author in `P` alone.
+        { kinds: [KIND_COMMENT], "#P": [user!.pubkey], limit: SCAN_LIMIT },
+      ];
+      const inGroups = mine.map((filter) => ({ ...filter, "#h": ids }));
+      const [cached, deletes] = await Promise.all([
+        store.query(inGroups, { relay: relayUrl }),
+        store.query([{ kinds: [KIND_DELETE_EVENT], "#h": ids, limit: SCAN_LIMIT }], { relay: relayUrl }),
       ]);
 
-      // Best-effort top-up for mentions older than the wire's live window.
-      try {
-        const fresh = await nostr.relay(relayUrl!).query(
-          [{ kinds: MENTION_KINDS, "#p": [user!.pubkey], limit: SCAN_LIMIT }],
-          { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) },
-        );
-        const byId = new Map<string, NostrRumor>();
-        for (const ev of [...cached, ...fresh]) byId.set(ev.id, ev);
-        return [...byId.values()];
-      } catch {
-        return cached;
+      // Best-effort top-up for mentions older than the wire's live window. Asked with and without
+      // the groups: relay29 answers no filter that names none, and a "General" comment is in none.
+      const byId = new Map(cached.map((ev) => [ev.id, ev]));
+      const reads = [inGroups, mine].map((filters) =>
+        nostr.relay(relayUrl!).query(filters, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) }));
+      for (const read of await Promise.allSettled(reads)) {
+        if (read.status === "fulfilled") for (const ev of read.value) byId.set(ev.id, ev);
       }
+      return withoutDeleted([...byId.values()], deletes, NO_ADMINS);
     },
     enabled: Boolean(relayUrl && groupIds.length > 0 && user),
     staleTime: 10_000,
@@ -92,7 +98,8 @@ export function useRelayInbox(
 
   useWireScopes((scopes) => {
     if (!idsKey) return;
-    for (const id of idsKey.split(",")) {
+    // "" rings for a comment on a thread in no group.
+    for (const id of ["", ...idsKey.split(",")]) {
       if (scopes.has(`nip29:${id}`)) {
         void queryClient.invalidateQueries({ queryKey });
         return;
@@ -110,12 +117,11 @@ export function useRelayInbox(
       if (event.pubkey === user.pubkey) continue; // your own message isn't inbox
       // Filtered here so the unread badge agrees with the list.
       if (mutedPubkeys.has(event.pubkey)) continue;
-      const h = event.tags.find(([n]) => n === "h")?.[1];
-      if (!h || !groupSet.has(h)) continue;
-      if (!event.tags.some(([n, v]) => n === "p" && v === user.pubkey)) continue;
+      const h = event.tags.find(([n]) => n === "h")?.[1] ?? "";
+      if (h ? !groupSet.has(h) : !nip29ThreadRootOf(event)) continue;
+      if (!nip29AddressedTo(event, user.pubkey)) continue;
 
-      const lastRead = readState[channelReadKey(relayUrl, h)] ?? 0;
-      const unread = event.created_at > lastRead;
+      const unread = event.created_at > nip29ReadStamp(readState, relayUrl, h, event);
       if (unread) unreadCount++;
       items.push({ event, groupId: h, unread });
     }

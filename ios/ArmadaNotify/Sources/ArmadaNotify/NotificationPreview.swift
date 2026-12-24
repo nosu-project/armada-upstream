@@ -281,6 +281,18 @@ enum NotificationPreview {
         return tags.contains { $0.count > 1 && $0[0] == "E" && !$0[1].isEmpty }
     }
 
+    /// A kind-11 thread's `title`, else its `subject` (`nip29ThreadTitle`).
+    static func threadTitle(kind: Int, tags: [[String]]) -> String? {
+        guard kind == 11 else { return nil }
+        for name in ["title", "subject"] {
+            for tag in tags where tag.count > 1 && tag[0] == name {
+                let value = tag[1].split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
     /// The thread a NIP-29 event replies into (`nip29ThreadRootOf`): a legacy
     /// kind-1111's `E`, else a kind 9's `root` marker, else its last `reply`.
     static func nip29ThreadRoot(kind: Int, tags: [[String]]) -> String? {
@@ -292,6 +304,38 @@ enum NotificationPreview {
         guard let reply = marked.last(where: { $0[3] == "reply" })?[1] else { return nil }
         let root = marked.first(where: { $0[3] == "root" })?[1] ?? reply
         return root.isEmpty ? nil : root
+    }
+
+    /// Whether an event is a comment on a NIP-7D thread in no group (`isGeneralComment`).
+    static func isGeneralComment(kind: Int, tags: [[String]]) -> Bool {
+        func has(_ name: String, _ test: (String) -> Bool) -> Bool {
+            tags.contains { $0.count > 1 && $0[0] == name && test($0[1]) }
+        }
+        return kind == 1111 && !has("h") { !$0.isEmpty } && has("K") { $0 == "11" } && has("E") { !$0.isEmpty }
+    }
+
+    /// Whether an event is addressed to `pubkey` (`nip29AddressedTo`): by a `p` tag, or as a
+    /// comment straight on their thread, whose author Nostrord names in `P` alone.
+    static func addressedTo(_ pubkey: String, kind: Int, tags: [[String]]) -> Bool {
+        func first(_ name: String) -> String? {
+            tags.first(where: { $0.count > 1 && $0[0] == name && !$0[1].isEmpty })?[1]
+        }
+        if tags.contains(where: { $0.count > 1 && $0[0] == "p" && $0[1] == pubkey }) { return true }
+        guard kind == 1111 else { return false }
+        if let parent = first("e"), parent != first("E") { return false }
+        return tags.contains { $0.count > 1 && $0[0] == "P" && $0[1] == pubkey }
+    }
+
+    /// A reply's own text: without the pointer to its parent that Flotilla's open with
+    /// (`nip29Body`).
+    static func withoutReplyPointer(_ content: String, kind: Int, tags: [[String]]) -> String {
+        guard kind == 9 || kind == 1111, tags.contains(where: { $0.count > 1 && $0[0] == "q" }) else { return content }
+        let text = content.drop(while: { $0.isWhitespace })
+        guard text.hasPrefix("nostr:nevent1") || text.hasPrefix("nostr:note1"),
+              let end = text.firstIndex(where: { $0.isWhitespace }) else { return content }
+        let gap = text[end...].prefix(while: { $0.isWhitespace })
+        let rest = text[gap.endIndex...]
+        return gap.contains(where: { $0.isNewline }) && !rest.isEmpty ? String(rest) : content
     }
 
     /// Elide to `contentCap`.

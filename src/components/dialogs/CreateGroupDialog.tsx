@@ -19,12 +19,14 @@ import { useRelayInfo } from "@/hooks/useRelayInfo";
 import { useUpdateUserGroupList } from "@/hooks/useUserGroupList";
 import { toast } from "@/hooks/useToast";
 import { common, FormattedMessage, t, useIntl } from "@/i18n";
-import { relayDeniesNip29 } from "@/lib/nip29";
+import { relayDeniesNip29, relayRejectionMessage } from "@/lib/nip29";
 import { relayToRouteParam } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 interface CreateGroupDialogProps {
   relayUrl: string;
+  /** Nest the new channel under this one. */
+  parent?: { id: string; name: string };
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -52,7 +54,7 @@ function toChannelSlug(name: string): string {
  * Create a NIP-29 group: kind 9007 then 9002 metadata, then add to kind 10009.
  * Buzz relays take everything in ONE 9007 (requires a `name` tag) and need a UUID id.
  */
-export function CreateGroupDialog({ relayUrl, open, onOpenChange }: CreateGroupDialogProps) {
+export function CreateGroupDialog({ relayUrl, parent, open, onOpenChange }: CreateGroupDialogProps) {
   const intl = useIntl();
   const { user } = useCurrentUser();
   const navigate = useNavigate();
@@ -90,13 +92,15 @@ export function CreateGroupDialog({ relayUrl, open, onOpenChange }: CreateGroupD
         await createGroup({ groupId: effectiveId, extraTags });
       } else {
         // Stops here, before the 9002 and the list entry, if the relay never makes the group.
-        await createGroup({ groupId: effectiveId, verify: { relaySelf } });
+        const created = await createGroup({ groupId: effectiveId, verify: { relaySelf } });
         await editMetadata.mutateAsync({
+          after: created,
           patch: {
             name: name.trim(),
             about: about.trim() || undefined,
             isPrivate,
             isClosed,
+            ...(parent ? { parent: parent.id } : {}),
           },
         });
       }
@@ -107,7 +111,7 @@ export function CreateGroupDialog({ relayUrl, open, onOpenChange }: CreateGroupD
       onOpenChange(false);
       navigate(`/s/${relayToRouteParam(relayUrl)}/${encodeURIComponent(effectiveId)}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : t({ id: "createGroupDialog.createFailed", defaultMessage: "Failed to create the channel." }));
+      setError(e instanceof Error ? relayRejectionMessage(e) : t({ id: "createGroupDialog.createFailed", defaultMessage: "Failed to create the channel." }));
     } finally {
       setPending(false);
     }
@@ -126,7 +130,15 @@ export function CreateGroupDialog({ relayUrl, open, onOpenChange }: CreateGroupD
             <FormattedMessage id="createGroupDialog.heading" defaultMessage="create a channel" />
           </h2>
           <p className="text-sm text-muted-foreground">
-            <FormattedMessage id="createGroupDialog.intro" defaultMessage="Channels are where your community talks. You'll be its first admin." />
+            {parent ? (
+              <FormattedMessage
+                id="createGroupDialog.introSubchannel"
+                defaultMessage="It will sit under <b>#{parent}</b>, with its own members. You'll be its first admin."
+                values={{ parent: parent.name, b: (chunks) => <span className="font-medium text-foreground">{chunks}</span> }}
+              />
+            ) : (
+              <FormattedMessage id="createGroupDialog.intro" defaultMessage="Channels are where your community talks. You'll be its first admin." />
+            )}
           </p>
         </div>
 
@@ -193,7 +205,11 @@ export function CreateGroupDialog({ relayUrl, open, onOpenChange }: CreateGroupD
               title={intl.formatMessage({ id: "createGroupDialog.private", defaultMessage: "Private" })}
               description={intl.formatMessage({ id: "createGroupDialog.privateDescription", defaultMessage: "Only members can read messages." })}
               checked={isPrivate}
-              onCheckedChange={setIsPrivate}
+              onCheckedChange={(on) => {
+                setIsPrivate(on);
+                // Open, anyone could let themselves in to read it; pyramid refuses that combination.
+                if (on) setIsClosed(true);
+              }}
             />
             {isBuzz ? (
               <PrivacyToggle

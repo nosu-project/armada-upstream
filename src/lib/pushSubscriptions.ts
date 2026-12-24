@@ -20,6 +20,7 @@ import type { NostrFilter } from "@nostrify/types";
 import type { ConcordSub } from "@/concord/lib/concordNotifications";
 
 const KIND_GROUP_MESSAGE = 9;
+const KIND_GROUP_THREAD = 11;
 const KIND_GROUP_REPLY = 1111;
 const KIND_REACTION = 7;
 const KIND_DM_NIP04 = 4;
@@ -98,7 +99,7 @@ export function buildPushSubscriptions(input: PushSubscriptionInput): PushSubscr
     nip29ByRelay.set(item.relay, bucket);
   }
 
-  // Replies/reactions have different kinds, so they can't overlap the kind-9 filters.
+  // Replies/reactions have different kinds, so they can't overlap the message filters.
   const directedKinds = [
     ...(prefs.replies ? [KIND_GROUP_REPLY] : []),
     ...(prefs.reactions ? [KIND_REACTION] : []),
@@ -119,7 +120,7 @@ export function buildPushSubscriptions(input: PushSubscriptionInput): PushSubscr
         id: logicalId("armada-groups"),
         replaces: replaces("armada-groups"),
         relays,
-        filter: { kinds: [KIND_GROUP_MESSAGE], "#h": allGroups },
+        filter: { kinds: [KIND_GROUP_MESSAGE, KIND_GROUP_THREAD], "#h": allGroups },
         notification: {
           title: "New message",
           body: "",
@@ -134,7 +135,7 @@ export function buildPushSubscriptions(input: PushSubscriptionInput): PushSubscr
         replaces: replaces("armada-groups-mention"),
         relays,
         filter: {
-          kinds: [KIND_GROUP_MESSAGE],
+          kinds: [KIND_GROUP_MESSAGE, KIND_GROUP_THREAD],
           "#h": mentionOnly,
           "#p": [pubkey],
         },
@@ -157,6 +158,31 @@ export function buildPushSubscriptions(input: PushSubscriptionInput): PushSubscr
           body: "",
           data: { scope: "group-mention", relays, inline_event: true },
         },
+      });
+    }
+
+    if (prefs.replies && watchedGroups.length > 0) {
+      const directed = { title: "New message", body: "", data: { scope: "group-mention" as const, relays, inline_event: true } };
+      // Nostrord names the author of the thread it comments on in `P` alone.
+      specs.push({
+        id: logicalId("armada-groups-thread-replies"),
+        relays,
+        filter: { kinds: [KIND_GROUP_REPLY], "#h": watchedGroups, "#P": [pubkey] },
+        notification: directed,
+      });
+      // Threads in no group (Flotilla's "General"). No filter can say "without an `h`", so a
+      // group's comments match too, and the worker drops one from a group not watched.
+      const general = { kinds: [KIND_GROUP_REPLY], "#K": [String(KIND_GROUP_THREAD)] };
+      specs.push({
+        id: logicalId("armada-groups-general"),
+        relays,
+        filter: { ...general, "#p": [pubkey] },
+        notification: directed,
+      }, {
+        id: logicalId("armada-groups-general-replies"),
+        relays,
+        filter: { ...general, "#P": [pubkey] },
+        notification: directed,
       });
     }
   }

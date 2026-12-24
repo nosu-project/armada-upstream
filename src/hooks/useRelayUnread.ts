@@ -4,20 +4,19 @@ import { useMemo } from "react";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useEventStore } from "@/hooks/useEventStore";
 import { useMutes } from "@/hooks/useMutes";
-import { channelReadKey, useReadState } from "@/hooks/useReadState";
+import { useReadState } from "@/hooks/useReadState";
 import { BUZZ_UNREAD_KINDS } from "@/buzz/kinds";
-import { KIND_GROUP_CHAT } from "@/lib/nip29";
+import { KIND_COMMENT, NIP29_TIMELINE_KINDS } from "@/lib/nip29";
+import { nip29ReadStamp } from "@/lib/nip29Read";
 import { useWireScopes } from "@/wire/useWireScopes";
 
 import type { NostrRumor } from "@/lib/nostrRumor";
 
-/** NIP-88 poll kind — counts toward channel activity like chat does. */
-const KIND_POLL = 1068;
 /**
- * Human-visible activity kinds: NIP-29 chat, polls, and Buzz "new content" (system/job events
+ * Human-visible activity kinds: the NIP-29 timeline's own, thread comments, and Buzz "new content" (system/job events
  * excluded as phantom unreads). Exported so the wire's unread-dot deferral counts the same kinds.
  */
-export const NIP29_ACTIVITY_KINDS = [...new Set([KIND_GROUP_CHAT, KIND_POLL, ...BUZZ_UNREAD_KINDS])];
+export const NIP29_ACTIVITY_KINDS = [...new Set([...NIP29_TIMELINE_KINDS, KIND_COMMENT, ...BUZZ_UNREAD_KINDS])];
 const ACTIVITY_KINDS = NIP29_ACTIVITY_KINDS;
 
 const SCAN_LIMIT = 300;
@@ -92,9 +91,7 @@ export function useRelayUnread(
       const h = event.tags.find(([n]) => n === "h")?.[1];
       if (!h || !groupIds.includes(h)) continue;
 
-      const lastRead = readState[channelReadKey(relayUrl, h)] ?? 0;
-      const isUnread = event.created_at > lastRead;
-      if (!isUnread) continue;
+      if (event.created_at <= nip29ReadStamp(readState, relayUrl, h, event)) continue;
 
       const mentionsMe = event.tags.some(([n, v]) => n === "p" && v === user.pubkey);
       const cur = byGroup[h];

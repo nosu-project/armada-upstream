@@ -39,7 +39,7 @@ export type Concord2Pane = (typeof CONCORD2_PANES)[number];
  * Non-channel panes of a NIP-29 server, in the group-id position (static
  * segments outrank `:groupId`, so a group named `projects` is unreachable).
  */
-export const NIP29_PANES = ["projects", "inbox"] as const;
+export const NIP29_PANES = ["projects", "inbox", "threads"] as const;
 export type Nip29Pane = (typeof NIP29_PANES)[number];
 
 export interface Nip29Route {
@@ -132,6 +132,8 @@ export function chatRoute(route: ChatRoute): string {
   switch (route.kind) {
     case "nip29": {
       const base = `/s/${relayToRouteParam(route.relayUrl)}`;
+      // A thread in no channel opens on the server's Threads page.
+      if (route.pane === "threads" || (!route.pane && !route.groupId && route.threadRoot)) return withFocus(`${base}/threads`, route);
       if (route.pane) return `${base}/${route.pane}`;
       if (!route.groupId) return base;
       return withFocus(`${base}/${encodeURIComponent(route.groupId)}`, route);
@@ -213,6 +215,7 @@ export function parseChatRoute(pathname: string): ChatRoute | null {
       if (seg.length === 3 && isNip29Pane(room)) return { kind: "nip29", relayUrl, pane: room };
       const focus = parseFocus(seg.slice(3));
       if (!focus) return null;
+      if (room === "threads" && focus.threadRoot) return { kind: "nip29", relayUrl, pane: room, ...focus };
       return { kind: "nip29", relayUrl, groupId: room, ...focus };
     }
     case "c": {

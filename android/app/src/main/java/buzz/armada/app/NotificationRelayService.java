@@ -102,7 +102,7 @@ import okhttp3.WebSocketListener;
  * polling.
  *
  * One WebSocket per relay is kept open with a live REQ:
- *   - {@code {kinds:[9], #h:[...ids-hosted-here], since}} group messages (a
+ *   - {@code {kinds:[9,11], #h:[...ids-hosted-here], since}} group messages (a
  *     NIP-29 group lives on one relay, so #h is scoped per relay)
  *   - {@code {kinds:[7,1111], #h:[...ids-hosted-here], #p:[userPubkey], since}} reactions/replies
  *   - {@code {kinds:[4], authors:[...follows], #p:[userPubkey], since}} DMs (friends only)
@@ -1099,6 +1099,8 @@ public class NotificationRelayService extends Service {
         // group-vs-1:1 discriminator (null ⇒ 1:1).
         CommunityRef community;
         final List<MsgEntry> messages = new ArrayList<>();
+        /** A NIP-29 room's newest message per thread, "" being its chat ({@link #threadsRead}). */
+        final java.util.Map<String, Long> threadTimes = new HashMap<>();
         long lastTimestampMs;
         // Most recent sender avatar seen for this room, used as the collapsed
         // notification's large icon (MessagingStyle Person icons only render in
@@ -1542,7 +1544,9 @@ public class NotificationRelayService extends Service {
      * Cancel each posted room whose newest notified message is at/older than
      * the read timestamp the WebView reports for that conversation, and drop its
      * accumulated history so a later message starts fresh rather than
-     * resurrecting read lines. A room with a newer unread message is left up.
+     * resurrecting read lines. A room with a newer unread message is left up. A
+     * NIP-29 room also goes once every line in it is covered by its own thread's
+     * stamp, which reads that thread and none of the channel's chat.
      */
     private void cancelReadRooms(java.util.Map<String, Long> readByKey) {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -1553,14 +1557,58 @@ public class NotificationRelayService extends Service {
             String readKey = readKeyForRoom(r.roomKey);
             if (readKey == null) continue;
             Long readTsSec = readByKey.get(readKey);
-            if (readTsSec == null) continue;
-            if (readTsSec * 1000L >= r.lastTimestampMs) {
+            if ((readTsSec != null && readTsSec * 1000L >= r.lastTimestampMs)
+                    || threadsRead(r.threadTimes, readKey, lastReadByKey)) {
                 manager.cancel(r.notifId);
                 it.remove();
                 if (BuildConfig.DEBUG) Log.d(TAG, "DISMISS (read): " + r.roomKey);
             }
         }
     }
+
+    /** The read-state key of one NIP-29 thread (nip29ThreadReadKey in ReadStateContext.ts). */
+    static String threadReadKey(String rootId) {
+        return "n29t:" + rootId;
+    }
+
+    /**
+     * Whether every message counted in {@code threadTimes} (thread id, "" for chat, to
+     * its newest message in ms) is read, by the room's stamp or by its thread's.
+     */
+    static boolean threadsRead(java.util.Map<String, Long> threadTimes, String roomReadKey,
+            java.util.Map<String, Long> readByKey) {
+        if (threadTimes.isEmpty()) return false;
+        Long room = readByKey.get(roomReadKey);
+        for (Map.Entry<String, Long> e : threadTimes.entrySet()) {
+            if (room != null && room * 1000L >= e.getValue()) continue;
+            Long own = e.getKey().isEmpty() ? null : readByKey.get(threadReadKey(e.getKey()));
+            if (own == null || own * 1000L < e.getValue()) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The thread a NIP-29 deep link is about: the one it opens ({@code …/t/<root>}), or
+     * the one it starts ({@code …/m/<id>} of a kind 11). "" for a channel's chat.
+     */
+    static String threadIdOfUrl(String url, java.util.Set<String> startedThreads) {
+        if (url == null) return "";
+        java.util.regex.Matcher m = FOCUS_SEGMENT.matcher(url);
+        if (!m.find()) return "";
+        return "t".equals(m.group(1)) || startedThreads.contains(m.group(2)) ? m.group(2) : "";
+    }
+
+    private static final java.util.regex.Pattern FOCUS_SEGMENT =
+            java.util.regex.Pattern.compile("/([tm])/([0-9a-f]{64})(?=/|$)");
+
+    /** Ids of the newest kind-11 threads notified, whose link names them as a message. */
+    private final java.util.Set<String> startedThreads = java.util.Collections.newSetFromMap(
+            new java.util.LinkedHashMap<String, Boolean>() {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 64;
+                }
+            });
 
     /**
      * The WebView read-state key for a notification room, or null when the room
@@ -2623,6 +2671,7 @@ public class NotificationRelayService extends Service {
 
         final String subGroups = "ag-" + Long.toHexString(System.nanoTime());
         final String subDirect = "ad-" + Long.toHexString(System.nanoTime() + 1);
+        final String subGeneral = "an-" + Long.toHexString(System.nanoTime() + 1);
         final String subDm = "am-" + Long.toHexString(System.nanoTime() + 3);
         // Prefix for one-shot kind-0 profile lookups. The sub id embeds only a
         // TRUNCATED key (see shortKey) so it stays within NIP-01's customary
@@ -2937,9 +2986,9 @@ public class NotificationRelayService extends Service {
                     JSONArray h = new JSONArray();
                     for (String id : myGroups) h.put(id);
 
-                    // Group messages: kind 9 in the groups this relay hosts.
+                    // Group messages (kind 9) and NIP-7D threads (kind 11) in the groups this relay hosts.
                     JSONObject f = new JSONObject();
-                    f.put("kinds", new JSONArray().put(9));
+                    f.put("kinds", new JSONArray().put(9).put(11));
                     f.put("#h", h);
                     f.put("since", requestSince);
                     sendReq(webSocket, subGroups, f);
@@ -2952,7 +3001,24 @@ public class NotificationRelayService extends Service {
                     f2.put("#h", h);
                     f2.put("#p", new JSONArray().put(userPubkey));
                     f2.put("since", requestSince);
-                    sendReq(webSocket, subDirect, f2);
+                    // Nostrord names the author of the thread it comments on in `P` alone.
+                    JSONObject f3 = new JSONObject();
+                    f3.put("kinds", new JSONArray().put(1111));
+                    f3.put("#h", h);
+                    f3.put("#P", new JSONArray().put(userPubkey));
+                    f3.put("since", requestSince);
+                    sendReq(webSocket, subDirect, f2, f3);
+
+                    // Comments on threads in no group (Flotilla's "General"). Its own REQ:
+                    // relay29 refuses a filter naming no group, and all beside it.
+                    JSONObject g1 = new JSONObject();
+                    g1.put("kinds", new JSONArray().put(1111));
+                    g1.put("#K", new JSONArray().put("11"));
+                    g1.put("since", requestSince);
+                    JSONObject g2 = new JSONObject(g1.toString());
+                    g1.put("#p", new JSONArray().put(userPubkey));
+                    g2.put("#P", new JSONArray().put(userPubkey));
+                    sendReq(webSocket, subGeneral, g1, g2);
                 }
                 // Direct messages (kind 4) addressed to me, on the DM/app relays
                 // (NOT the NIP-29 group relays — DMs don't live there). Scoped to
@@ -3820,6 +3886,13 @@ public class NotificationRelayService extends Service {
                             }
                         }
                     }
+                    return;
+                }
+                if (dropped != null && sub.equals(dropped.subGeneral)) {
+                    // Refused for its shape: asking again gets the same answer.
+                    dropped.standingSubs.remove(sub);
+                    dropped.walledSubs.remove(sub);
+                    dropped.endBackfill(sub);
                     return;
                 }
                 recordHealthError("subscription_closed");
@@ -5589,13 +5662,14 @@ public class NotificationRelayService extends Service {
         // published self-copy) must not re-notify.
         boolean storedBefore = false;
         switch (kind) {
-            case 9: case 1068: case 7: case 1111: case 5: case 1059: case 4:
+            case 9: case 11: case 1068: case 7: case 1111: case 5: case 1059: case 4:
                 // The relay is passed through because it decides the tenant for
                 // NIP-29 kinds (see RelayScope) and which handoff queue carries
                 // the event, so the WebView's ingest can route it to the same
                 // place. Without it a group-scoped event would have nowhere
                 // honest to go and would be dropped.
-                storedBefore = ServiceStore.ingest(this, event, relayUrl);
+                // A comment in no group is no tenant's: its page reads the relay.
+                storedBefore = !isGeneralComment(event) && ServiceStore.ingest(this, event, relayUrl);
                 // Live only past its own sub's EOSE (the inbox's, or the Concord sub's for a
                 // stream address), as handleDm17Wrap and the Concord path date their copies.
                 RelayConnection feeding = kind == 1059 ? connectionFor(relayUrl) : null;
@@ -5847,7 +5921,7 @@ public class NotificationRelayService extends Service {
         }
         if (authorBlocked(author, dmMutedPeers)) return;
 
-        boolean mentionsMe = pTags(event).contains(userPubkey);
+        boolean mentionsMe = addressedTo(event, userPubkey);
 
         // The group this event belongs to, needed before the gate below so a
         // "mentions only" room can drop it. Recomputed into nip29GroupId after
@@ -5872,7 +5946,7 @@ public class NotificationRelayService extends Service {
                 : kind == 9 ? markedThreadRoot(event) : null;
         // Pre-compute the NIP-29 room key for the synchronous active-room check
         // below (so we don't need to re-extract the group id inside the callback).
-        final String nip29GroupId = tagValue(event, "h");
+        final String nip29GroupId = isGeneralComment(event) ? "" : tagValue(event, "h");
         final String nip29RoomKey = nip29GroupId != null
                 ? "h:" + relayUrl + "|" + nip29GroupId : null;
         // SYNCHRONOUS active-room suppression: check before the async profile
@@ -5890,17 +5964,20 @@ public class NotificationRelayService extends Service {
             String line;
             String url;
             switch (kind) {
-                case 9: {
+                case 9:
+                case 11: {
                     if (nip29ThreadRoot != null) {
                         line = NotificationContent.messageText(labels(), messagePreview(event), true);
                     } else {
-                        line = messagePreview(event);
+                        String title = kind == 11 ? threadTitle(event) : null;
+                        line = title != null ? truncate(cleanContent(title)) : messagePreview(event);
                         if (line.isEmpty()) line = str(R.string.notif_sent_message);
                         if (mention) line = str(R.string.notif_mentioned_you, line);
                     }
                     url = nip29GroupId != null
                             ? "/s/" + relayToRouteParam(relayUrl) + "/" + uriEncode(nip29GroupId)
                             : "/";
+                    if (kind == 11) startedThreads.add(id);
                     // Land on the message itself, inside its thread when it is a reply.
                     url = appendMessageSegment(appendThreadSegment(url, nip29ThreadRoot), id);
                     break;
@@ -5917,7 +5994,8 @@ public class NotificationRelayService extends Service {
                 case 1111: {
                     line = NotificationContent.messageText(labels(), messagePreview(event), true);
                     url = nip29GroupId != null
-                            ? "/s/" + relayToRouteParam(relayUrl) + "/" + uriEncode(nip29GroupId)
+                            ? "/s/" + relayToRouteParam(relayUrl) + "/"
+                                    + (nip29GroupId.isEmpty() ? "threads" : uriEncode(nip29GroupId))
                             : "/";
                     // Deep-link to the reply inside its thread (uppercase `E`
                     // root id): a tap opens the thread panel and lands on the
@@ -5951,6 +6029,17 @@ public class NotificationRelayService extends Service {
                 enqueueRoomMessage(
                         /*community=*/null, "dm:" + author, fName, fUrl,
                         author, fName, picture, fLine, fTs, /*mention=*/false);
+                return;
+            }
+            if (nip29GroupId.isEmpty()) {
+                // A thread in no group is the server's own.
+                String server = relayUrl.replaceFirst("(?i)^wss?://", "").replaceFirst("/$", "");
+                CommunityRef community = new CommunityRef(
+                        GROUP_PREFIX + nip29RoomKey, server,
+                        "/s/" + relayToRouteParam(relayUrl) + "/threads", null, null, null, null);
+                enqueueRoomMessage(
+                        community, nip29RoomKey, server, fUrl,
+                        author, fName, picture, fLine, fTs, mention);
                 return;
             }
             // Resolve the group's display name; it becomes the conversation
@@ -6045,7 +6134,7 @@ public class NotificationRelayService extends Service {
      * has neither text nor recognizable media.
      */
     private String messagePreview(JSONObject event) {
-        String content = event.optString("content");
+        String content = withoutReplyPointer(event);
         String preview = truncate(cleanContent(content));
         if (!preview.isEmpty()) return preview;
         String sent = labels().sentMedia(NotificationContent.mediaKind(firstImetaMime(event), content));
@@ -6261,18 +6350,20 @@ public class NotificationRelayService extends Service {
      */
     private boolean passesFilter(JSONObject event, int kind, String relayUrl) {
         switch (kind) {
-            case 9: {
-                // {kinds:[9], "#h":ids} — only the groups THIS relay hosts.
+            case 9:
+            case 11: {
+                // {kinds:[9,11], "#h":ids} — only the groups THIS relay hosts.
                 Set<String> gids = relayToGroupIds.get(relayUrl);
                 return gids != null && gids.contains(tagValue(event, "h"));
             }
             case 7:
             case 1111: {
-                // {kinds:[7,1111], "#h":ids, "#p":[me]} on the group's host relay.
+                // {kinds:[7,1111], "#h":ids, "#p"/"#P":[me]} on the group's host relay, or a
+                // comment on a thread in no group there.
                 Set<String> gids = relayToGroupIds.get(relayUrl);
                 return gids != null
-                        && gids.contains(tagValue(event, "h"))
-                        && pTags(event).contains(userPubkey);
+                        && (gids.contains(tagValue(event, "h")) || (!gids.isEmpty() && isGeneralComment(event)))
+                        && addressedTo(event, userPubkey);
             }
             case 4:
                 // {kinds:[4], authors:dmFollows, "#p":[me]} on the DM relays.
@@ -6331,6 +6422,7 @@ public class NotificationRelayService extends Service {
         if (mentionOnly && !mentionsMe) return false;
         switch (kind) {
             case 9:
+            case 11:
                 return wantsResolvedGroupMessage(mentionOnly, mentionsMe);
             case 7:
                 return prefs.optBoolean("reactions", true);
@@ -6500,8 +6592,8 @@ public class NotificationRelayService extends Service {
         heldMessages.clear();
         for (HeldMessage m : due) {
             String readKey = readKeyForRoom(m.roomKey);
-            Long readSec = readKey != null ? lastReadByKey.get(readKey) : null;
-            if (readSec != null && readSec * 1000L >= m.timestampMs) {
+            if (readKey != null && threadsRead(java.util.Collections.singletonMap(
+                    m.roomKey.startsWith("h:") ? threadIdOfUrl(m.url, startedThreads) : "", m.timestampMs), readKey, lastReadByKey)) {
                 if (BuildConfig.DEBUG) Log.d(TAG, "HELD read elsewhere: " + m.roomKey);
                 continue;
             }
@@ -6605,6 +6697,7 @@ public class NotificationRelayService extends Service {
         // re-uses the just-added line.
         if (!avatarRefresh && !room.messages.isEmpty() && !isNotifActive(manager, room.notifId)) {
             room.messages.clear();
+            room.threadTimes.clear();
             room.lastTimestampMs = timestampMs;
         }
 
@@ -6633,6 +6726,9 @@ public class NotificationRelayService extends Service {
             }
             room.title = roomTitle;
             room.url = url;
+            if (roomKey.startsWith("h:")) {
+                room.threadTimes.merge(threadIdOfUrl(url, startedThreads), timestampMs, Math::max);
+            }
         }
         room.lastTimestampMs = Math.max(room.lastTimestampMs, timestampMs);
         if (avatar != null) {
@@ -8717,6 +8813,53 @@ public class NotificationRelayService extends Service {
             JSONArray tag = tags.optJSONArray(i);
             if (tag != null && name.equals(tag.optString(0)) && tag.length() > 1) {
                 return tag.optString(1);
+            }
+        }
+        return null;
+    }
+
+    /** Whether an event is a comment on a NIP-7D thread in no group (isGeneralComment in nip29Threads.ts). */
+    static boolean isGeneralComment(JSONObject event) {
+        String root = tagValue(event, "E");
+        return event.optInt("kind", -1) == 1111
+                && (tagValue(event, "h") == null || tagValue(event, "h").isEmpty())
+                && "11".equals(tagValue(event, "K"))
+                && root != null && !root.isEmpty();
+    }
+
+    /**
+     * Whether an event is addressed to `pubkey` (nip29AddressedTo in nip29Threads.ts): by a `p`
+     * tag, or as a comment straight on their thread, whose author Nostrord names in `P` alone.
+     */
+    static boolean addressedTo(JSONObject event, String pubkey) {
+        if (pTags(event).contains(pubkey)) return true;
+        if (event.optInt("kind", -1) != 1111) return false;
+        String parent = tagValue(event, "e");
+        if (parent != null && !parent.isEmpty() && !parent.equals(tagValue(event, "E"))) return false;
+        return pubkey != null && pubkey.equals(tagValue(event, "P"));
+    }
+
+    private static final Pattern REPLY_POINTER = Pattern.compile(
+            "^\\s*nostr:(?:note1|nevent1)[02-9ac-hj-np-z]+[^\\S\\n]*\\n\\s*(?=\\S)");
+
+    /** A reply's own text: without the pointer to its parent that Flotilla's open with (nip29Body). */
+    static String withoutReplyPointer(JSONObject event) {
+        String content = event.optString("content");
+        int kind = event.optInt("kind", -1);
+        if ((kind != 9 && kind != 1111) || tagValue(event, "q") == null) return content;
+        return REPLY_POINTER.matcher(content).replaceFirst("");
+    }
+
+    /** A kind-11 thread's `title`, else its `subject`, or null (nip29ThreadTitle in nip29Threads.ts). */
+    static String threadTitle(JSONObject event) {
+        JSONArray tags = event.optJSONArray("tags");
+        if (tags == null) return null;
+        for (String name : new String[] {"title", "subject"}) {
+            for (int i = 0; i < tags.length(); i++) {
+                JSONArray tag = tags.optJSONArray(i);
+                if (tag == null || !name.equals(tag.optString(0))) continue;
+                String value = tag.optString(1).replaceAll("\\s+", " ").trim();
+                if (!value.isEmpty()) return value;
             }
         }
         return null;

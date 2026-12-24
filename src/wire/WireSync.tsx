@@ -37,7 +37,7 @@ import { warmupCommunities } from "@/concord/lib/loginWarmup";
 import { openPlaneWrapsChunked } from "@/concord/lib/planeSync";
 import { ackPendingWraps, peekPendingWraps, queryRumorsByChannel, writeOpened, writeRumors } from "@/concord/lib/rumorStore";
 import { authorGateVersion, authorsReadableOn, onAuthorGateChange, registerStreamKeys } from "@/concord/lib/streamAuth";
-import { channelReadKey, concordReadKey, useReadStateGetter } from "@/hooks/useReadState";
+import { concordReadKey, useReadStateGetter } from "@/hooks/useReadState";
 import { NIP29_ACTIVITY_KINDS } from "@/hooks/useRelayUnread";
 import { effectiveDmRelays } from "@/contexts/AppContext";
 import { useAppContext } from "@/hooks/useAppContext";
@@ -55,6 +55,7 @@ import { onFoldedWrite } from "@/lib/foldedCache";
 import { ArmadaNotification } from "@/lib/nativeNotifications";
 import { forgetDm17Arrivals } from "@/lib/nip17/dm17Store";
 import { readConcordArrivals, refreshConcordArrivals } from "@/concord/lib/concordArrivals";
+import { nip29ReadStamp } from "@/lib/nip29Read";
 import { NIP29_PAGE_SIZE } from "@/lib/nip29Sync";
 import { hasNativeNotificationService, normalizeRelayUrl } from "@/lib/platform";
 import { onRelayReopened } from "@/lib/relayReopen";
@@ -63,6 +64,7 @@ import { perfCount, perfMark } from "@/lib/perf";
 import { emitWireScopes, onWireScopes } from "@/wire/bus";
 import { useWireNip29Groups } from "@/wire/useWireNip29Groups";
 import { concordCandidateRings, ingestWireEvents } from "@/wire/ingest";
+import { useGeneralThreadsWire } from "@/wire/useGeneralThreadsWire";
 import { registerCandidateRecheck, registerPushedEventIngest } from "@/wire/notify";
 import { verifyEventOnce } from "@/lib/verifyCache";
 import { bootLedgers, isLedgerFilter, partitionByLedger, recordLedger, type BootLedger } from "@/wire/bootLedger";
@@ -595,7 +597,7 @@ interface Nip29DotContext {
 
 /** Whether a NIP-29 server's rail dot is lit, judged like the rail (useRelayUnread + mute rule). */
 async function nip29ServerDotted(
-  store: { query(filters: NostrFilter[], opts?: { relay?: string }): Promise<Array<Pick<NostrEvent, "pubkey" | "tags" | "created_at">>> },
+  store: { query(filters: NostrFilter[], opts?: { relay?: string }): Promise<Array<Pick<NostrEvent, "id" | "kind" | "pubkey" | "tags" | "created_at">>> },
   relay: string,
   groupIds: string[],
   ctx: Nip29DotContext,
@@ -610,7 +612,7 @@ async function nip29ServerDotted(
     if (event.pubkey === ctx.pubkey) continue; // never unread from self
     const h = event.tags.find(([n]) => n === "h")?.[1];
     if (!h || !idSet.has(h)) continue;
-    if (event.created_at <= (ctx.readState[channelReadKey(relay, h)] ?? 0)) continue;
+    if (event.created_at <= nip29ReadStamp(ctx.readState, relay, h, event)) continue;
     if (!ctx.isMuted(relay, h)) return true;
     if (event.tags.some(([n, v]) => n === "p" && v === ctx.pubkey)) return true;
   }
@@ -890,6 +892,9 @@ function WireSyncInner() {
   }, [nip29Groups, groupList?.groups]);
   // …minus the servers deferred under the unread-dot rule.
   const groups = useWireNip29Deferral(allNip29Groups);
+  useGeneralThreadsWire(groups, user?.pubkey, (event, relay) => {
+    void ingestWireEvents(sinksRef.current, [event], { live: true, relay });
+  });
 
   // Live gift-wrap relays: MUST match useDm17's inbox scan — effective DM
   // relays UNION the published kind 10050 (where senders deliver); otherwise

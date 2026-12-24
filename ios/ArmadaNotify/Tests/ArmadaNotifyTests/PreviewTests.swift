@@ -171,6 +171,14 @@ final class PreviewTests: XCTestCase {
         XCTAssertFalse(NotificationPreview.isThreadReply(kind: 7, tags: [["e", "parent", "", "reply"]]))
     }
 
+    /// Mirrors `nip29ThreadTitle` (src/lib/nip29Threads.ts).
+    func testThreadTitle() {
+        XCTAssertEqual(NotificationPreview.threadTitle(kind: 11, tags: [["subject", "Old"], ["title", " A \n title "]]), "A title")
+        XCTAssertEqual(NotificationPreview.threadTitle(kind: 11, tags: [["title", ""], ["subject", "Old"]]), "Old")
+        XCTAssertNil(NotificationPreview.threadTitle(kind: 11, tags: []))
+        XCTAssertNil(NotificationPreview.threadTitle(kind: 9, tags: [["title", "No"]]))
+    }
+
     /// Mirrors `nip29ThreadRootOf` (src/lib/nip29Threads.ts).
     func testNip29ThreadRoot() {
         XCTAssertEqual(NotificationPreview.nip29ThreadRoot(kind: 9, tags: [["e", "root", "", "reply"]]), "root")
@@ -178,6 +186,12 @@ final class PreviewTests: XCTestCase {
             NotificationPreview.nip29ThreadRoot(kind: 9, tags: [["e", "root", "", "root"], ["e", "parent", "", "reply"]]),
             "root"
         )
+        let me = "me"
+        XCTAssertFalse(NotificationPreview.addressedTo(me, kind: 1111, tags: [["E", "r"], ["P", me], ["e", "c"], ["p", "you"]]))
+        XCTAssertTrue(NotificationPreview.addressedTo(me, kind: 1111, tags: [["E", "r"], ["P", me], ["e", "r"]]))
+        XCTAssertEqual(NotificationPreview.withoutReplyPointer("nostr:nevent1qqs\n\nyes", kind: 9, tags: [["q", "x"]]), "yes")
+        XCTAssertEqual(NotificationPreview.withoutReplyPointer("nostr:nevent1qqs\n\nyes", kind: 1111, tags: [["q", "x"]]), "yes")
+        XCTAssertEqual(NotificationPreview.withoutReplyPointer("nostr:nevent1qqs", kind: 9, tags: [["q", "x"]]), "nostr:nevent1qqs")
         XCTAssertEqual(NotificationPreview.nip29ThreadRoot(kind: 1111, tags: [["E", "root"], ["e", "parent"]]), "root")
         XCTAssertNil(NotificationPreview.nip29ThreadRoot(kind: 9, tags: [["e", "root"]]))
         XCTAssertNil(NotificationPreview.nip29ThreadRoot(kind: 9, tags: [["e", "root", "", "root"]]))

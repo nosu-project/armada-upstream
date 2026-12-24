@@ -2,7 +2,7 @@ import type { NostrFilter } from "@nostrify/nostrify";
 import type { NostrRumor } from "@/lib/nostrRumor";
 import { nip19 } from "nostr-tools";
 
-import { getLocale, t } from "@/i18n";
+import { getLocale, t } from "@/i18n/intl";
 import { normalizeRelayUrl, relayToRouteParam } from "@/lib/platform";
 import { tryNaddrEncode } from "@/lib/safeNip19";
 
@@ -24,8 +24,14 @@ export const KIND_DELETE = 5;
 export const KIND_REACTION = 7;
 /** Chat message inside a group (requires `h` tag). */
 export const KIND_GROUP_CHAT = 9;
-/** NIP-22 comment — used here as a threaded reply to a chat message. */
+/** NIP-7D thread root: a titled post, answered by NIP-22 comments (requires `h` tag inside a group). */
+export const KIND_THREAD = 11;
+/** NIP-88 poll, posted to the group like a message. */
+export const KIND_GROUP_POLL = 1068;
+/** NIP-22 comment: a reply under a kind-11 thread, or (from older clients) under a chat message. */
 export const KIND_COMMENT = 1111;
+/** What a group's timeline shows as rows. */
+export const NIP29_TIMELINE_KINDS = [KIND_GROUP_CHAT, KIND_THREAD, KIND_GROUP_POLL];
 
 /** Moderation: add user / set roles. */
 export const KIND_PUT_USER = 9000;
@@ -147,6 +153,10 @@ export interface Nip29Group {
   hasLivekit: boolean;
   /** Supported kinds, when restricted. `undefined` = all kinds. */
   supportedKinds?: number[];
+  /** The group this one is a subgroup of. */
+  parentId?: string;
+  /** Its subgroups, in display order. */
+  childIds?: string[];
   event: NostrRumor;
 }
 
@@ -386,11 +396,14 @@ export function parseGroupMetadata(event: NostrRumor, relay: string): Nip29Group
   if (!id) return undefined;
 
   const supported = tag(event, "supported_kinds");
+  const name = tag(event, "name")?.[1];
+  // pyramid keeps a deleted group's 39000, emptied out under this name.
+  if (name === "[deleted]" && hasTag(event, "hidden") && hasTag(event, "closed")) return undefined;
 
   return {
     id,
     relay,
-    name: tag(event, "name")?.[1] || id,
+    name: name || id,
     picture: tag(event, "picture")?.[1],
     banner: tag(event, "banner")?.[1],
     about: tag(event, "about")?.[1],
@@ -402,6 +415,8 @@ export function parseGroupMetadata(event: NostrRumor, relay: string): Nip29Group
     supportedKinds: supported
       ? supported.slice(1).map(Number).filter((n) => Number.isInteger(n))
       : undefined,
+    parentId: tag(event, "parent")?.[1] || undefined,
+    childIds: event.tags.filter(([n, v]) => n === "child" && v).map(([, v]) => v),
     event,
   };
 }

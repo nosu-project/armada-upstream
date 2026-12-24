@@ -7,30 +7,28 @@ import { ServerRail } from "@/components/layout/ServerRail";
 import { SwipeReveal } from "@/components/layout/SwipeReveal";
 import { ServerScopeProvider } from "@/components/ServerScopeProvider";
 import { ReplyPreview } from "@/components/chat/ChatMessage";
-import { ThreadPanel } from "@/components/chat/ThreadPanel";
+import { Nip29ThreadDetail } from "@/components/chat/Nip29ThreadDetail";
 import { DisplayName } from "@/components/DisplayName";
 import { UserAvatar } from "@/components/UserAvatar";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ChatScopeContext } from "@/contexts/ChatScopeContext";
 import { useAuthor } from "@/hooks/useAuthor";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useEvent } from "@/hooks/useEvent";
 import { useGroupMembership } from "@/hooks/useGroupMembership";
-import { useGroupReactions } from "@/hooks/useReactions";
-import { useGroupThreads, useSendThreadReply } from "@/hooks/useThread";
-import { channelReadKey, useReadStateActions } from "@/hooks/useReadState";
+import { nip29ThreadReadKey, useReadStateActions } from "@/hooks/useReadState";
 import { useRelayGroups } from "@/hooks/useRelayGroups";
 import { useRelayInbox, type InboxItem } from "@/hooks/useRelayInbox";
 import { useScopedDisplayName } from "@/hooks/useScopedDisplayName";
 import { shortTimeAgo } from "@/lib/formatTime";
-import { nip29ThreadRootOf } from "@/lib/nip29Threads";
+import { listedAsMember } from "@/lib/nip29Channels";
+import { nip29ReadKeyOf } from "@/lib/nip29Read";
+import { nip29SearchText, nip29ThreadIdOf, nip29ThreadRootOf } from "@/lib/nip29Threads";
 import { routeParamToRelay } from "@/lib/platform";
 import { chatRoute } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { FormattedMessage, useIntl } from "@/i18n";
 
-import type { ChatMsg, ChatTransport } from "@/components/chat/transport";
 import type { NostrRumor } from "@/lib/nostrRumor";
 
 /** One inbox row: who mentioned you, where, and a preview — click to open it. */
@@ -81,7 +79,7 @@ function InboxRow({
             unread ? "text-foreground" : "text-muted-foreground",
           )}
         >
-          <ReplyPreview content={event.content} />
+          <ReplyPreview content={nip29SearchText(event)} />
         </p>
       </div>
       {unread && <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary" aria-label={intl.formatMessage({ id: "inboxPage.unread", defaultMessage: "Unread" })} />}
@@ -111,53 +109,22 @@ function InboxThreadDetail({
   const { data: fetchedRoot } = useEvent(needFetch ? rootId : undefined, [relayUrl]);
   const root: NostrRumor | undefined = needFetch ? fetchedRoot ?? undefined : mention;
 
-  const { threadRepliesFor } = useGroupThreads(relayUrl, groupId, root ? [root.id] : []);
-  const replies = root ? threadRepliesFor(root.id) : [];
-  const replyIdsSig = replies.map((r) => r.id).join(",");
-  const tallyIds = useMemo(
-    () => (root ? [root.id, ...(replyIdsSig ? replyIdsSig.split(",") : [])] : []),
-    [root, replyIdsSig],
-  );
-  const { reactionsFor } = useGroupReactions(relayUrl, groupId, tallyIds);
-  // Memoized: every message row reads this context.
-  const chatScope = useMemo(() => ({ kind: "nip29" as const, relayUrl, groupId }), [relayUrl, groupId]);
-  const sendThreadReply = useSendThreadReply(relayUrl, groupId);
-
   const { data: membership } = useGroupMembership(relayUrl, groupId);
-  const canWrite = Boolean(user && membership?.isMember);
-
-  const transport = useMemo<ChatTransport>(
-    () => ({
-      messages: [],
-      isLoading: false,
-      canWrite,
-      canModerate: false,
-      threadRepliesFor,
-      reactionsFor,
-      sendThreadReply: async (r: ChatMsg, content: string, tags: string[][]) => {
-        await sendThreadReply(r as NostrRumor, content, tags);
-      },
-    }),
-    [canWrite, threadRepliesFor, reactionsFor, sendThreadReply],
-  );
-
+  if (!root) {
+    return (
+      <div className="flex flex-1 items-center justify-center">
+        <Loader2 className="size-5 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
   return (
-    <ChatScopeContext.Provider value={chatScope}>
-      {root ? (
-        <ThreadPanel
-          root={root}
-          transport={transport}
-          relayUrl={relayUrl}
-          groupId={groupId}
-          canWrite={canWrite}
-          onClose={onClose}
-        />
-      ) : (
-        <div className="flex flex-1 items-center justify-center">
-          <Loader2 className="size-5 animate-spin text-muted-foreground" />
-        </div>
-      )}
-    </ChatScopeContext.Provider>
+    <Nip29ThreadDetail
+      root={root}
+      relayUrl={relayUrl}
+      groupId={groupId}
+      canWrite={Boolean(user && (!groupId || listedAsMember(membership?.status, true)))}
+      onClose={onClose}
+    />
   );
 }
 
@@ -200,7 +167,8 @@ export function InboxPage() {
   }
 
   const selectItem = (item: InboxItem) => {
-    markRead(channelReadKey(relayUrl, item.groupId), item.event.created_at);
+    // Only this conversation: it opens here, not its channel.
+    markRead(nip29ThreadReadKey(nip29ThreadIdOf(item.event) ?? item.event.id), item.event.created_at);
     setSelectedId(item.event.id);
   };
 
@@ -210,16 +178,9 @@ export function InboxPage() {
   };
 
   const markAllRead = () => {
-    const latestByGroup = new Map<string, number>();
-    for (const item of items) {
-      if (!item.unread) continue;
-      latestByGroup.set(
-        item.groupId,
-        Math.max(latestByGroup.get(item.groupId) ?? 0, item.event.created_at),
-      );
-    }
-    for (const [groupId, ts] of latestByGroup) {
-      markRead(channelReadKey(relayUrl, groupId), ts);
+    // Stamps are monotonic, so the newest per key wins whatever the order.
+    for (const { event, groupId, unread } of items) {
+      if (unread) markRead(nip29ReadKeyOf(relayUrl, groupId, event), event.created_at);
     }
   };
 
@@ -257,7 +218,7 @@ export function InboxPage() {
                 <FormattedMessage id="inboxPage.title" defaultMessage="Inbox" />
               </h1>
             </div>
-            {selected && (
+            {selected?.groupId && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -319,7 +280,9 @@ export function InboxPage() {
                     <InboxRow
                       key={item.event.id}
                       item={item}
-                      channelName={nameById.get(item.groupId) ?? item.groupId}
+                      channelName={item.groupId
+                        ? nameById.get(item.groupId) ?? item.groupId
+                        : intl.formatMessage({ id: "serverThreads.general", defaultMessage: "General" })}
                       selected={item.event.id === selectedId}
                       onOpen={selectItem}
                     />

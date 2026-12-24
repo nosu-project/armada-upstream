@@ -57,6 +57,7 @@ import { ComposerBoundsProvider, getComposerCollisionPadding, useComposerBoundsR
 import { contextActionsAt, keepSelectionOnRightPress, withImageActions } from "@/contexts/ChatImageMenuContext";
 import { isIosApp } from "@/lib/platform";
 import { sendsOnEnter } from "@/lib/sendOnEnter";
+import { nip29Body } from "@/lib/nip29Threads";
 import { hasZaps } from "@/lib/zaps";
 import { fullDateTime, shortClockTime, shortTimeAgo } from "@/lib/formatTime";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -100,6 +101,7 @@ export type ThreadMessagePresentation = "chat" | "comment" | "post";
 
 export function ThreadMessage({
   event,
+  text,
   reactions,
   zaps,
   zapEnabled = false,
@@ -121,10 +123,12 @@ export function ThreadMessage({
   documentMarkdown = false,
 }: {
   event: ChatMsg;
+  /** What it says, where that isn't all of its content (a pointer to its parent left out). */
+  text?: string;
   presentation?: ThreadMessagePresentation;
   /** Long-form markdown (a NIP-34 issue/comment) rather than chat text; no note embeds. */
   documentMarkdown?: boolean;
-  /** `comment` only: an always-visible in-place reply action. */
+  /** Reply to this one message; on a touch `comment` it is always visible. */
   onReply?: (event: ChatMsg) => void;
   /** This thread's route; rows append their own `/m/<id>` to it. */
   permalink?: ChatRoute;
@@ -161,6 +165,7 @@ export function ThreadMessage({
   const metadata = author.data?.metadata;
   const displayName = useScopedDisplayName(event.pubkey, metadata);
   const intl = useIntl();
+  const shown = useMemo(() => (text === undefined || text === event.content ? event : { ...event, content: text }), [event, text]);
   const when = new Date(event.created_at * 1000);
 
   const [jsonOpen, setJsonOpen] = useState(false);
@@ -195,6 +200,8 @@ export function ThreadMessage({
     menuPickerPending.current = false;
     setMenuPickerOpen(true);
   }, []);
+  const isPost = presentation === "post";
+  const isComment = presentation === "comment";
   const chatScope = useChatScope();
   const reportTo = reportDestination(chatScope);
   const canReport = Boolean(reportTo && user && !isOwn);
@@ -230,6 +237,9 @@ export function ThreadMessage({
   if (canZap && !isEditing) {
     menuActions.push({ id: "zap", label: intl.formatMessage({ id: "threadPanel.action.zap", defaultMessage: "Zap message" }), icon: Zap, onSelect: () => setZapOpen(true) });
   }
+  if (onReply && !isComment && !isEditing) {
+    menuActions.push({ id: "reply", label: intl.formatMessage(common.reply), icon: Reply, onSelect: () => onReply(shown) });
+  }
   if (canEdit && !isEditing) {
     menuActions.push({ id: "edit", label: intl.formatMessage({ id: "threadPanel.action.edit", defaultMessage: "Edit message" }), icon: Pencil, onSelect: () => onEdit?.(event) });
   }
@@ -238,7 +248,7 @@ export function ThreadMessage({
     label: intl.formatMessage({ id: "threadPanel.action.copyText", defaultMessage: "Copy text" }),
     icon: Copy,
     groupStart: true,
-    onSelect: () => writeClipboardText(event.content).catch(() => undefined),
+    onSelect: () => writeClipboardText(shown.content).catch(() => undefined),
   });
   if (!isRumor) {
     menuActions.push({ id: "copy-id", label: intl.formatMessage({ id: "threadPanel.action.copyId", defaultMessage: "Copy message ID" }), icon: Link2, onSelect: copyMessageId });
@@ -291,20 +301,18 @@ export function ThreadMessage({
     for (const action of personModeration.actions) menuActions.push({ ...action, moderation: true });
   }
 
-  const overflowActions = menuActions.filter((a) => a.id !== "zap");
-  const isPost = presentation === "post";
-  const isComment = presentation === "comment";
+  const overflowActions = menuActions.filter((a) => a.id !== "zap" && a.id !== "reply");
 
   const body = isEditing ? (
     <MessageEditBox
-      content={event.content}
+      content={shown.content}
       tags={event.tags}
       sendOnEnter={sendsOnEnter(config.sendOnEnter, isTouch)}
       onSubmit={(text, emoji) => onEditSubmit?.(event, text, emoji)}
       onCancel={() => onEditCancel?.()}
     />
   ) : (
-    <ChatContent event={event} className={isPost ? "text-chat leading-relaxed" : "text-chat"} everyoneMention={everyoneMention} documentMarkdown={documentMarkdown} disableNoteEmbeds={documentMarkdown} />
+    <ChatContent event={shown} className={isPost ? "text-chat leading-relaxed" : "text-chat"} everyoneMention={everyoneMention} documentMarkdown={documentMarkdown} disableNoteEmbeds={documentMarkdown} />
   );
   const reactionRow = ((zaps && hasZaps(zaps.tally)) || (reactions && reactions.tallies.length > 0)) ? (
     <ReactionBar
@@ -328,14 +336,14 @@ export function ThreadMessage({
       zap={canZap ? { onOpen: () => setZapOpen(true) } : undefined}
       overflowActions={overflowActions}
     >
-      {/* A forum comment's Reply lives in the toolbar, as a chat message's does. */}
-      {isComment && onReply && (
+      {/* A comment's Reply lives in the toolbar, as a chat message's does. */}
+      {onReply && (
         <Button
           variant="ghost"
           size="icon"
           aria-label={intl.formatMessage(common.reply)}
           className="size-8 touch:size-11 text-muted-foreground hover:text-primary"
-          onClick={() => onReply(event)}
+          onClick={() => onReply(shown)}
         >
           <Reply className="size-4 touch:size-5" />
         </Button>
@@ -456,7 +464,7 @@ export function ThreadMessage({
           <div className="-ml-2 mt-0.5">
             <button
               type="button"
-              onClick={() => onReply(event)}
+              onClick={() => onReply(shown)}
               className="inline-flex items-center gap-1 clip-corner px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground touch:py-2"
             >
               <Reply className="size-3.5" />
@@ -590,6 +598,12 @@ interface ThreadPanelProps {
   rootHeader?: ReactNode;
   /** The root offers no edit/delete (it isn't the transport's to change). */
   rootReadOnly?: boolean;
+  /** The root can't be edited but can be deleted: an edit gives it a new id, which strands its replies. */
+  rootUneditable?: boolean;
+  /** What a reply answers, shown above it, when that is another reply. */
+  replyContextFor?: (reply: ChatMsg) => ReactNode;
+  /** Offer Reply on each reply, naming it to {@link ChatTransport.sendThreadReply} (NIP-22 comments nest). */
+  nestedReplies?: boolean;
   /** See {@link ThreadMessage}'s `documentMarkdown`. */
   documentMarkdown?: boolean;
   placeholder?: string;
@@ -603,7 +617,7 @@ interface ThreadPanelProps {
  * Thread side panel: root, replies and a reply composer. Transport-driven
  * (`threadRepliesFor`/`sendThreadReply`); replies never appear in the main timeline.
  */
-export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, canWrite, mentionPubkeys, botCommands, conversationRelays, encryptAttachments = false, disappearingTimer, autoFocus = false, open = true, permalink, onClose, onExpandChange, title, rootHeader, rootReadOnly = false, documentMarkdown = false, placeholder, readOnlyNotice, postNotice }: ThreadPanelProps) {
+export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, canWrite, mentionPubkeys, botCommands, conversationRelays, encryptAttachments = false, disappearingTimer, autoFocus = false, open = true, permalink, onClose, onExpandChange, title, rootHeader, rootReadOnly = false, rootUneditable = false, replyContextFor, nestedReplies = false, documentMarkdown = false, placeholder, readOnlyNotice, postNotice }: ThreadPanelProps) {
   const intl = useIntl();
   const isPost = Boolean(rootTitle);
   const threadRepliesFor = transport.threadRepliesFor;
@@ -648,6 +662,7 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
     textEffects: isRumor,
   });
   const [isExpanded, setIsExpanded] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<ChatMsg | undefined>(undefined);
 
   useEffect(() => {
     onExpandChange?.(isExpanded);
@@ -715,6 +730,7 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
 
   useLayoutEffect(() => {
     scrollToBottom("auto");
+    setReplyingTo(undefined);
   }, [root.id, scrollToBottom]);
 
   // `/t/<root>/m/<reply>`: replies are real DOM, so look up by id; unknown ids
@@ -742,10 +758,13 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
   });
   /** The reader's own reply is on its way: follow it down wherever they were. */
   const followOwnReplyRef = useRef(false);
+  const answered = replyingTo && replies.some((r) => r.id === replyingTo.id) ? replyingTo : undefined;
+  const onReplyTo = nestedReplies && canWrite && !postNotice ? setReplyingTo : undefined;
   const sendReply = useStableCallback(async (text: string, tags: string[][]) => {
     followOwnReplyRef.current = true;
     try {
-      await transport.sendThreadReply?.(root, text, tags);
+      await transport.sendThreadReply?.(root, text, tags, answered);
+      setReplyingTo(undefined);
     } finally {
       followOwnReplyRef.current = false;
     }
@@ -800,7 +819,7 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
             {rootTitle}
           </h2>
         ))}
-        <ThreadMessage event={root} permalink={permalink} reactions={reactionsFor?.(root.id)} zaps={zapsFor?.(root.id)} zapEnabled={zapEnabled} onSendZap={onSendZap} onSendOnchainZap={onSendOnchainZap} canReact={canWrite && transport.canReact !== false} canModerate={canModerate} isRumor={isRumor} everyoneMention={transport.mentionsEveryone?.(root)} onDelete={rootReadOnly ? undefined : onDelete} isEditing={editingId === root.id} onEdit={rootReadOnly ? undefined : startEditing} onEditSubmit={handleEditSubmit} onEditCancel={cancelEditing} documentMarkdown={documentMarkdown} />
+        <ThreadMessage event={root} permalink={permalink} reactions={reactionsFor?.(root.id)} zaps={zapsFor?.(root.id)} zapEnabled={zapEnabled} onSendZap={onSendZap} onSendOnchainZap={onSendOnchainZap} canReact={canWrite && transport.canReact !== false} canModerate={canModerate} isRumor={isRumor} everyoneMention={transport.mentionsEveryone?.(root)} onDelete={rootReadOnly ? undefined : onDelete} isEditing={editingId === root.id} onEdit={rootReadOnly || rootUneditable ? undefined : startEditing} onEditSubmit={handleEditSubmit} onEditCancel={cancelEditing} documentMarkdown={documentMarkdown} />
         </div>
       )}
       <LabelledRule className="px-3 py-1 mt-1">
@@ -840,7 +859,7 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
         <div className="flex items-center gap-2 min-w-0">
           <MessagesSquare className="size-4 text-muted-foreground shrink-0" />
           <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground truncate">
-            {title ?? (isPost ? intl.formatMessage({ id: "threadPanel.post", defaultMessage: "Post" }) : intl.formatMessage({ id: "threadPanel.thread", defaultMessage: "Thread" }))}{replies.length > 0 ? ` · ${replies.length}` : ""}
+            {title ?? (isPost && !nestedReplies ? intl.formatMessage({ id: "threadPanel.post", defaultMessage: "Post" }) : intl.formatMessage({ id: "threadPanel.thread", defaultMessage: "Thread" }))}{replies.length > 0 ? ` · ${replies.length}` : ""}
           </h3>
         </div>
         <div className="flex items-center gap-1">
@@ -869,9 +888,11 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
                 !!prev &&
                 prev.pubkey === reply.pubkey &&
                 reply.created_at - prev.created_at < CONTINUATION_WINDOW_SECONDS;
+              const replyContext = replyContextFor?.(reply);
               return (
                 <div key={reply.id} data-event-id={reply.id} data-scroll-anchor={`reply:${reply.id}`} className="pt-1">
-                  <ThreadMessage event={reply} permalink={permalink} reactions={reactionsFor?.(reply.id)} zaps={zapsFor?.(reply.id)} zapEnabled={zapEnabled} onSendZap={onSendZap} onSendOnchainZap={onSendOnchainZap} canReact={canWrite && transport.canReact !== false} canModerate={canModerate} isRumor={isRumor} continuation={continuation} everyoneMention={transport.mentionsEveryone?.(reply)} onDelete={onDelete} isEditing={editingId === reply.id} onEdit={startEditing} onEditSubmit={handleEditSubmit} onEditCancel={cancelEditing} documentMarkdown={documentMarkdown} />
+                  {replyContext}
+                  <ThreadMessage event={reply} text={replyContext ? nip29Body(reply) : undefined} onReply={onReplyTo} permalink={permalink} reactions={reactionsFor?.(reply.id)} zaps={zapsFor?.(reply.id)} zapEnabled={zapEnabled} onSendZap={onSendZap} onSendOnchainZap={onSendOnchainZap} canReact={canWrite && transport.canReact !== false} canModerate={canModerate} isRumor={isRumor} continuation={continuation} everyoneMention={transport.mentionsEveryone?.(reply)} onDelete={onDelete} isEditing={editingId === reply.id} onEdit={startEditing} onEditSubmit={handleEditSubmit} onEditCancel={cancelEditing} documentMarkdown={documentMarkdown} />
                 </div>
               );
             })}
@@ -906,6 +927,9 @@ export function ThreadPanel({ root, rootTitle, transport, relayUrl, groupId, can
           canMentionEveryone={transport.canMentionEveryone}
           mentionRoles={transport.mentionRoles}
           placeholder={placeholder ?? (isPost ? intl.formatMessage({ id: "threadPanel.placeholderComment", defaultMessage: "Add a comment…" }) : intl.formatMessage({ id: "threadPanel.placeholderReply", defaultMessage: "Reply in thread…" }))}
+          replyTo={answered}
+          onCancelReply={() => setReplyingTo(undefined)}
+          onJumpToReply={scrollToReply}
           draftScope={`thread:${root.id}`}
           // No `shareRoute`: the room's own composer is the share destination.
           // Not on touch, like the channel composer: iOS takes a focus from outside the tap

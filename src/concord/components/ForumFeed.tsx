@@ -54,11 +54,16 @@ function ParticipantStack({ pubkeys }: { pubkeys: readonly string[] }) {
 /** One post row in the work-item row shape (`ProjectsView`). */
 const ForumPostRow = memo(function ForumPostRow({
   post,
+  threads,
   isNew,
+  label,
   onOpen,
   onRequestDelete,
 }: {
   post: ForumPost;
+  /** Where the post lives, when the list spans several channels. */
+  label?: string;
+  threads: boolean;
   isNew: boolean;
   onOpen: (post: ForumPost) => void;
   /** Set when the reader may delete this post (their own, or as a moderator). */
@@ -77,7 +82,9 @@ const ForumPostRow = memo(function ForumPostRow({
   const heldHost = heldImage && !senderHeld ? mediaHost(heldImage.url) ?? heldImage.url : undefined;
   const rootId = post.root.id;
   const load = useCallback(() => revealMessageMedia(rootId), [rootId]);
-  const menuLabel = intl.formatMessage({ id: "forumFeed.postActions", defaultMessage: "Post actions" });
+  const menuLabel = threads
+    ? intl.formatMessage({ id: "forumFeed.threadActions", defaultMessage: "Thread actions" })
+    : intl.formatMessage({ id: "forumFeed.postActions", defaultMessage: "Post actions" });
   return (
     // "New" is the dot and the bold title; the row keeps the card's fill.
     <div className="group/post relative">
@@ -100,6 +107,7 @@ const ForumPostRow = memo(function ForumPostRow({
               </span>
             </span>
             <span className="block truncate text-xs leading-4 text-muted-foreground">
+              {label && <span className="font-medium text-foreground/80">{label} · </span>}
               <DisplayName pubkey={post.root.pubkey} />
               <span title={fullDateTime(post.root.created_at)}> · {shortTimeAgo(post.root.created_at)}</span>
               {hasComments && (
@@ -148,14 +156,18 @@ const ForumPostRow = memo(function ForumPostRow({
         <DropdownMenuContent align="end" className="min-w-48">
           <DropdownMenuItem onSelect={() => onOpen(post)}>
             <SquareArrowOutUpRight className="size-4" />
-            <FormattedMessage id="forumFeed.openPost" defaultMessage="Open post" />
+            {threads
+                  ? <FormattedMessage id="forumFeed.openThread" defaultMessage="Open thread" />
+                  : <FormattedMessage id="forumFeed.openPost" defaultMessage="Open post" />}
           </DropdownMenuItem>
           {onRequestDelete && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem className="text-destructive focus:text-destructive" onSelect={() => onRequestDelete(post)}>
                 <Trash2 className="size-4" />
-                <FormattedMessage id="forumFeed.deletePost" defaultMessage="Delete post" />
+                {threads
+                  ? <FormattedMessage id="forumFeed.deleteThread" defaultMessage="Delete thread" />
+                  : <FormattedMessage id="forumFeed.deletePost" defaultMessage="Delete post" />}
               </DropdownMenuItem>
             </>
           )}
@@ -302,6 +314,7 @@ function PostGroup({
 /** Forum channel (CORD-03 §2 `view: "forum"`): titled posts as rows over `forumPosts()`. */
 export function ForumFeed({
   posts,
+  threads = false,
   sort,
   onSortChange,
   isLoading,
@@ -311,6 +324,7 @@ export function ForumFeed({
   onLoadOlder,
   onOpen,
   isNew,
+  labelOf,
   onNewPost,
   viewer,
   canModerate = false,
@@ -320,6 +334,8 @@ export function ForumFeed({
 }: {
   /** Already sorted (`forumPosts`), pinned first. */
   posts: readonly ForumPost[];
+  /** Name them threads rather than posts (NIP-29's NIP-7D threads). */
+  threads?: boolean;
   sort: ForumSort;
   onSortChange: (sort: ForumSort) => void;
   isLoading: boolean;
@@ -330,6 +346,7 @@ export function ForumFeed({
   onLoadOlder?: () => Promise<number>;
   onOpen: (post: ForumPost) => void;
   isNew: (post: ForumPost) => boolean;
+  labelOf?: (post: ForumPost) => string;
   /** Undefined when the reader may not write. */
   onNewPost?: () => void;
   /** The reader's pubkey: their own posts are theirs to delete. */
@@ -389,7 +406,9 @@ export function ForumFeed({
             {onNewPost && (
               <Button size="sm" className="ml-auto clip-corner-lg h-8 gap-1.5 touch:h-11" onClick={onNewPost}>
                 <Plus className="size-4" />
-                <FormattedMessage id="forumFeed.newPost" defaultMessage="New post" />
+                {threads
+                  ? <FormattedMessage id="forumFeed.newThread" defaultMessage="New thread" />
+                  : <FormattedMessage id="forumFeed.newPost" defaultMessage="New post" />}
               </Button>
             )}
           </div>
@@ -414,11 +433,15 @@ export function ForumFeed({
               </div>
               <p className="font-medium">{syncing
                 ? <FormattedMessage id="forumFeed.catchingUp" defaultMessage="Catching up" />
-                : <FormattedMessage id="forumFeed.empty" defaultMessage="No posts yet" />}</p>
+                : threads
+                  ? <FormattedMessage id="forumFeed.emptyThreads" defaultMessage="No threads yet" />
+                  : <FormattedMessage id="forumFeed.empty" defaultMessage="No posts yet" />}</p>
               {onNewPost && !syncing && (
                 <Button className="clip-corner-lg gap-1.5" onClick={onNewPost}>
                   <Plus className="size-4" />
-                  <FormattedMessage id="forumFeed.writeFirst" defaultMessage="Write the first post" />
+                  {threads
+                  ? <FormattedMessage id="forumFeed.startFirstThread" defaultMessage="Start the first thread" />
+                  : <FormattedMessage id="forumFeed.writeFirst" defaultMessage="Write the first post" />}
                 </Button>
               )}
             </div>
@@ -427,14 +450,14 @@ export function ForumFeed({
               {pinned.length > 0 && (
                 <PostGroup eyebrow={intl.formatMessage({ id: "forumFeed.pinned", defaultMessage: "Pinned" })} icon={Pin}>
                   {pinned.map((post) => (
-                    <ForumPostRow key={post.root.id} post={post} isNew={isNew(post)} onOpen={onOpen} onRequestDelete={deleteFor(post)} />
+                    <ForumPostRow key={post.root.id} post={post} threads={threads} isNew={isNew(post)} label={labelOf?.(post)} onOpen={onOpen} onRequestDelete={deleteFor(post)} />
                   ))}
                 </PostGroup>
               )}
               {rest.length > 0 && (
-                <PostGroup eyebrow={pinned.length > 0 ? intl.formatMessage({ id: "forumFeed.posts", defaultMessage: "Posts" }) : undefined}>
+                <PostGroup eyebrow={pinned.length > 0 ? threads ? intl.formatMessage({ id: "forumFeed.threads", defaultMessage: "Threads" }) : intl.formatMessage({ id: "forumFeed.posts", defaultMessage: "Posts" }) : undefined}>
                   {rest.map((post) => (
-                    <ForumPostRow key={post.root.id} post={post} isNew={isNew(post)} onOpen={onOpen} onRequestDelete={deleteFor(post)} />
+                    <ForumPostRow key={post.root.id} post={post} threads={threads} isNew={isNew(post)} label={labelOf?.(post)} onOpen={onOpen} onRequestDelete={deleteFor(post)} />
                   ))}
                 </PostGroup>
               )}
@@ -449,8 +472,12 @@ export function ForumFeed({
                   >
                     {isLoadingOlder ? <Loader2 className="size-4 animate-spin" /> : <ChevronDown className="size-4" />}
                     {isLoadingOlder
-                      ? <FormattedMessage id="forumFeed.loadingOlder" defaultMessage="Loading older posts" />
-                      : <FormattedMessage id="forumFeed.loadOlder" defaultMessage="Load older posts" />}
+                      ? threads
+                        ? <FormattedMessage id="forumFeed.loadingOlderThreads" defaultMessage="Loading older threads" />
+                        : <FormattedMessage id="forumFeed.loadingOlder" defaultMessage="Loading older posts" />
+                      : threads
+                        ? <FormattedMessage id="forumFeed.loadOlderThreads" defaultMessage="Load older threads" />
+                        : <FormattedMessage id="forumFeed.loadOlder" defaultMessage="Load older posts" />}
                   </Button>
                 </div>
               )}

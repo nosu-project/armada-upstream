@@ -5,10 +5,15 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useEventStore } from "@/hooks/useEventStore";
+import { dropDeleted, useGroupDeletes } from "@/hooks/useGroupDeletes";
 import { useMutedPubkeys } from "@/hooks/useMuteList";
 import { useNostrPublish } from "@/hooks/useNostrPublish";
 import { recordAskedIds, useRefetchOnNewIds } from "@/hooks/useRefetchOnNewIds";
-import { KIND_DELETE, KIND_REACTION } from "@/lib/nip29";
+import { toast } from "@/hooks/useToast";
+import { t } from "@/i18n";
+import { KIND_DELETE, KIND_REACTION, relayRejectionMessage } from "@/lib/nip29";
+import { isPublishQueuedError } from "@/lib/publishOutbox";
+import { isFinalRefusal } from "@/lib/relayRefusal";
 
 import { setCapped, type MessageReactions } from "@/components/chat/transport";
 import type { NostrFilter } from "@nostrify/nostrify";
@@ -139,8 +144,8 @@ function reactionsKey(relayUrl: string | undefined, groupId: string | undefined)
 }
 
 function reactionFilters(ids: string[], groupId: string, window: Pick<NostrFilter, "since" | "limit">): NostrFilter[] {
-  // `#h` is REQUIRED: relay29 serves no filter with an `#e` alone.
-  return [{ kinds: [KIND_REACTION], "#e": ids, "#h": [groupId], ...window }];
+  // `#h` is REQUIRED: relay29 serves no filter with an `#e` alone. "" is a thread in no group.
+  return [{ kinds: [KIND_REACTION], "#e": ids, ...(groupId ? { "#h": [groupId] } : {}), ...window }];
 }
 
 /**
@@ -155,6 +160,8 @@ export function useGroupReactions(
   opts?: {
     /** Messages cache key for resolving targets at click time; Buzz channels pass their own. */
     messagesKey?: readonly unknown[];
+    /** Finds a target the messages cache doesn't hold, such as a thread's comment. */
+    targetOf?: (id: string) => NostrRumor | undefined;
   },
 ): { reactionsFor: (id: string) => MessageReactions } {
   const { nostr } = useNostr();
@@ -173,7 +180,7 @@ export function useGroupReactions(
     queryFn: async ({ signal }) => {
       const ids = idsSig ? idsSig.split(",") : [];
       recordAskedIds(queryClient, queryKey, ids);
-      if (!relayUrl || !groupId || ids.length === 0) return new Map();
+      if (!relayUrl || groupId === undefined || ids.length === 0) return new Map();
       const store = await eventStore;
 
       // Cap so each per-id index cursor stops early (scan cost scales with the window).
@@ -215,24 +222,32 @@ export function useGroupReactions(
       }
       return mergeReactions(groupReactionsByTarget(cached), unmirrored);
     },
-    enabled: Boolean(relayUrl && groupId) && Boolean(idsSig),
+    enabled: Boolean(relayUrl && groupId !== undefined) && Boolean(idsSig),
     staleTime: 15_000,
   });
-  useRefetchOnNewIds(queryKey, idsSig, Boolean(relayUrl && groupId));
+  useRefetchOnNewIds(queryKey, idsSig, Boolean(relayUrl && groupId !== undefined));
 
   useEffect(() => {
-    if (!relayUrl || !groupId || !idsSig) return;
+    if (!relayUrl || groupId === undefined || !idsSig) return;
     const ids = idsSig.split(",");
     const controller = new AbortController();
 
     (async () => {
       try {
         for await (const msg of nostr.relay(relayUrl).req(
-          reactionFilters(ids, groupId, { since: nowSecs() - 5 }),
+          [
+            ...reactionFilters(ids, groupId, { since: nowSecs() - 5 }),
+            // The wire carries a group's deletions; outside one they are asked for here.
+            ...(groupId ? [] : [{ kinds: [KIND_DELETE], "#k": [String(KIND_REACTION)], since: nowSecs() - 5 }]),
+          ],
           { signal: controller.signal },
         )) {
           if (msg[0] !== "EVENT") continue;
           const event = msg[2] as NostrRumor;
+          if (event.kind === KIND_DELETE) {
+            queryClient.setQueryData<Map<string, NostrRumor[]>>(queryKey, (old) => old && dropDeleted(old, event));
+            continue;
+          }
           queryClient.setQueryData<Map<string, NostrRumor[]>>(queryKey, (old) =>
             mergeReactions(old, [event]),
           );
@@ -270,7 +285,7 @@ export function useGroupReactions(
           tags: [
             ["e", mineEventId],
             ["k", String(KIND_REACTION)],
-            ["h", groupId!],
+            ...(groupId ? [["h", groupId]] : []),
           ],
           relay: relayUrl,
         });
@@ -279,31 +294,58 @@ export function useGroupReactions(
           ["e", target.id],
           ["p", target.pubkey],
           ["k", String(target.kind)],
-          ["h", groupId!],
+          ...(groupId ? [["h", groupId]] : []),
           ...customEmojiReactionTags(content, emojiUrl),
         ];
-        await createEvent({ kind: KIND_REACTION, content, tags, relay: relayUrl });
+        let sentId: string | undefined;
+        try {
+          await createEvent({
+            kind: KIND_REACTION,
+            content,
+            tags,
+            relay: relayUrl,
+            onSigned: (event) => { sentId = event.id; },
+          });
+        } catch (error) {
+          // Stored before it was sent: refused for good, it would show as a reaction nobody else has.
+          if (sentId && isFinalRefusal(error)) {
+            await (await eventStore).remove([{ ids: [sentId] }], { relay: relayUrl });
+          }
+          throw error;
+        }
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey });
     },
+    onError: (error) => {
+      queryClient.invalidateQueries({ queryKey });
+      if (isPublishQueuedError(error)) return;
+      toast({
+        title: t({ id: "useReactions.failed", defaultMessage: "Couldn't react" }),
+        description: relayRejectionMessage(error),
+        variant: "destructive",
+      });
+    },
   });
 
+  const isDeleted = useGroupDeletes(relayUrl, groupId);
   const talliesById = useMemo(() => {
     const out = new Map<string, ReactionTally[]>();
     const map = reactionsQuery.data;
     if (!map) return out;
     for (const [targetId, reactions] of map) {
-      out.set(targetId, tallyReactions(reactions, user?.pubkey, mutedPubkeys));
+      out.set(targetId, tallyReactions(reactions.some(isDeleted) ? reactions.filter((e) => !isDeleted(e)) : reactions, user?.pubkey, mutedPubkeys));
     }
     return out;
-  }, [reactionsQuery.data, user?.pubkey, mutedPubkeys]);
+  }, [reactionsQuery.data, user?.pubkey, mutedPubkeys, isDeleted]);
 
   // Stable closures/objects per id so unchanged rows keep React.memo; `mutate` churns, so read it
   // from a ref at click time.
   const reactRef = useRef(react.mutate);
   reactRef.current = react.mutate;
+  const targetRef = useRef(opts?.targetOf);
+  targetRef.current = opts?.targetOf;
   const reactCache = useRef(new Map<string, (input: ReactInput) => void>());
   const objCache = useRef(new Map<string, { tallies: ReactionTally[]; value: MessageReactions }>());
 
@@ -315,7 +357,7 @@ export function useGroupReactions(
       if (hit && hit.tallies === tallies) return hit.value;
       let fn = reactCache.current.get(id);
       if (!fn) {
-        fn = nip29ReactFn(queryClient, messagesKey, reactRef, id);
+        fn = nip29ReactFn(queryClient, messagesKey, reactRef, targetRef, id);
         setCapped(reactCache.current, id, fn);
       }
       const value: MessageReactions = { tallies, react: fn };
@@ -339,11 +381,12 @@ function nip29ReactFn(
   queryClient: QueryClient,
   messagesKey: readonly unknown[],
   reactRef: { readonly current: (input: { target: NostrRumor } & ReactInput) => void },
+  targetRef: { readonly current: ((id: string) => NostrRumor | undefined) | undefined },
   id: string,
 ): (input: ReactInput) => void {
   return (input) => {
     const messages = queryClient.getQueryData<NostrRumor[]>(messagesKey) ?? [];
-    const target = messages.find((m) => m.id === id);
+    const target = messages.find((m) => m.id === id) ?? targetRef.current?.(id);
     if (!target) return;
     reactRef.current({ target, ...input });
   };

@@ -1,4 +1,4 @@
-import { CalendarClock, Crown, DoorOpen, Headphones, IdCard, Loader2, LogOut, MessageSquareText, Phone, Pin, ScrollText, Search, Settings2, Shield, ShieldOff, Trash2, UserMinus, UserPlus } from "lucide-react";
+import { CalendarClock, Crown, DoorOpen, FolderPlus, Headphones, IdCard, Loader2, LogOut, MessageSquareText, MessagesSquare, Phone, Pin, ScrollText, Search, Settings2, Shield, ShieldOff, Trash2, UserMinus, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
@@ -25,10 +25,12 @@ import {
 import { ChatSearchBar } from "@/components/chat/ChatSearchBar";
 import { CalendarEventsBar } from "@/components/chat/CalendarEventsBar";
 import { GroupChat } from "@/components/chat/GroupChat";
+import { JoinRequestsBar } from "@/components/chat/JoinRequestsBar";
 import { MemberList } from "@/components/chat/MemberList";
 import { PinnedMessagesBar } from "@/components/chat/PinnedMessagesBar";
 import { GroupBannerImage } from "@/components/GroupBannerImage";
 import { CreateEventDialog } from "@/components/dialogs/CreateEventDialog";
+import { CreateGroupDialog } from "@/components/dialogs/CreateGroupDialog";
 import { GroupSettingsDialog } from "@/components/dialogs/GroupSettingsDialog";
 import { InvitePeopleDialog } from "@/components/dialogs/InvitePeopleDialog";
 import { ServerProfileDialog } from "@/components/dialogs/ServerProfileDialog";
@@ -59,6 +61,7 @@ import { useChannelNavValue } from "@/hooks/useChannelNav";
 import { useGroup } from "@/hooks/useGroup";
 import { useGroupMembership, useJoinGroup, useLeaveGroup } from "@/hooks/useGroupMembership";
 import { useGroupModeration } from "@/hooks/useGroupModeration";
+import { useJoinRequests } from "@/hooks/useGroupRoster";
 import { useRelayMembers } from "@/hooks/useRelayMembers";
 import { useHeaderOverflow } from "@/hooks/useHeaderOverflow";
 import { useMemberListVisible } from "@/hooks/useMemberListVisible";
@@ -74,16 +77,23 @@ import { useUpdateUserGroupList, useUserGroupList } from "@/hooks/useUserGroupLi
 import { useRelayGroups } from "@/hooks/useRelayGroups";
 import { toast } from "@/hooks/useToast";
 import { common, FormattedMessage, t, useIntl } from "@/i18n";
-import { routeParamToRelay } from "@/lib/platform";
+import { routeParamToRelay, relayToRouteParam } from "@/lib/platform";
 import { rememberLastChannel } from "@/lib/lastChannel";
 import { chatRoute } from "@/lib/routes";
 import { NIP29_REMOVE_CONFIRM, tierChangeConfirm, type TierChange } from "@/lib/memberTierConfirm";
-import { relayRejectionMessage, type Nip29Admin } from "@/lib/nip29";
+import { KIND_GROUP_CHAT, KIND_THREAD, relayRejectionMessage, type Nip29Admin } from "@/lib/nip29";
+import { channelTree, groupSupportsKind, listedAsMember } from "@/lib/nip29Channels";
 import { displayHost, sanitizeImageSrc } from "@/lib/sanitizeUrl";
 import { cn } from "@/lib/utils";
 import { activateScope, nip29Scope } from "@/wire/activation";
 
-function JoinBanner({ relayUrl, groupId, isClosed }: { relayUrl: string; groupId: string; isClosed: boolean }) {
+function JoinBanner({ relayUrl, groupId, isClosed, isPending }: {
+  relayUrl: string;
+  groupId: string;
+  isClosed: boolean;
+  /** Asked already, and nobody has answered. */
+  isPending: boolean;
+}) {
   const intl = useIntl();
   const join = useJoinGroup(relayUrl, groupId);
   const { mutateAsync: updateList } = useUpdateUserGroupList();
@@ -95,7 +105,7 @@ function JoinBanner({ relayUrl, groupId, isClosed }: { relayUrl: string; groupId
   // Invite links only pre-fill the code; joining waits for the click.
   const handleJoin = useCallback(async () => {
     try {
-      await join.mutateAsync({ code: code.trim() || undefined });
+      await join.mutateAsync({ code: code.trim() || undefined, claim: searchParams.get("claim") ?? undefined });
       // Joining is the explicit intent that puts the server in the 10009 list (the rail's source).
       updateList({ type: "add-group", ref: { id: groupId, relay: relayUrl } }).catch(() => undefined);
       toast({
@@ -112,13 +122,18 @@ function JoinBanner({ relayUrl, groupId, isClosed }: { relayUrl: string; groupId
         variant: "destructive",
       });
     }
-  }, [join, code, updateList, groupId, relayUrl]);
+  }, [join, code, searchParams, updateList, groupId, relayUrl]);
 
   return (
     <div className="flex flex-wrap items-center gap-2 mx-gutter mt-stack px-4 py-2.5 clip-corner-lg bg-chrome">
       <DoorOpen className="size-4 text-primary shrink-0" />
       <span className="text-sm flex-1 min-w-40">
-        {inviteCode ? (
+        {isPending ? (
+          <FormattedMessage
+            id="groupPage.join.pending"
+            defaultMessage="You asked to join. Someone who runs this channel has to let you in."
+          />
+        ) : inviteCode ? (
           <FormattedMessage
             id="groupPage.join.invited"
             defaultMessage="You've been invited to this channel on <b>{host}</b>."
@@ -141,7 +156,7 @@ function JoinBanner({ relayUrl, groupId, isClosed }: { relayUrl: string; groupId
           className="h-8 w-36 text-sm"
         />
       )}
-      <Button size="sm" className="h-8" onClick={handleJoin} disabled={join.isPending}>
+      <Button size="sm" className="h-8" onClick={handleJoin} disabled={join.isPending || (isPending && !code.trim())}>
         {join.isPending ? (
           <Loader2 className="size-3.5 animate-spin" />
         ) : (
@@ -213,6 +228,8 @@ export function GroupPage() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [pinsOpen, setPinsOpen] = useState(false);
+  const [threadsChosen, setThreadsOpen] = useState(false);
+  const [subchannelOpen, setSubchannelOpen] = useState(false);
   const [eventsOpen, setEventsOpen] = useState(false);
   const [createEventOpen, setCreateEventOpen] = useState(false);
   const [serverProfileOpen, setServerProfileOpen] = useState(false);
@@ -293,7 +310,7 @@ export function GroupPage() {
   const navChannels = useMemo(
     () =>
       relayUrl
-        ? (relayGroups ?? []).map((g) => ({
+        ? channelTree(relayGroups ?? []).map(({ group: g }) => ({
             name: g.name,
             go: () => navigate(chatRoute({ kind: "nip29", relayUrl, groupId: g.id })),
           }))
@@ -306,6 +323,10 @@ export function GroupPage() {
     () => (relayUrl && groupId ? { kind: "nip29" as const, relayUrl, groupId } : undefined),
     [relayUrl, groupId],
   );
+
+  // Shared with the sidebar's badges, so it reads nothing more.
+  const relayJoinRequests = useJoinRequests(relayUrl, !isBuzz);
+  const joinRequests = useMemo(() => relayJoinRequests.filter((r) => r.groupId === groupId), [relayJoinRequests, groupId]);
 
   const { pinnedRefs, unpin } = usePinnedMessages(relayUrl, groupId);
   const hasPins = pinnedRefs.length > 0;
@@ -327,6 +348,7 @@ export function GroupPage() {
   useEffect(() => {
     if (pinsOpen && !hasPins) setPinsOpen(false);
   }, [pinsOpen, hasPins]);
+  const closeThreads = useCallback(() => setThreadsOpen(false), []);
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchQuery("");
@@ -337,6 +359,7 @@ export function GroupPage() {
   // Close on group change so the new chat opens flush.
   useEffect(() => {
     setChannelsOpen(false);
+    setThreadsOpen(false);
   }, [groupId]);
   const [membersOpen, setMembersOpen] = useMobileMembersOverlay(
     `${relayUrl ?? ""}|${groupId ?? ""}`,
@@ -357,6 +380,11 @@ export function GroupPage() {
   // exactly the 10009 list, changed only by explicit action.
 
   const group = details?.group;
+  // A group that takes threads but no chat (`supported_kinds`) is its threads.
+  const takesChat = groupSupportsKind(group, KIND_GROUP_CHAT);
+  const takesThreads = groupSupportsKind(group, KIND_THREAD);
+  const threadsOpen = takesThreads && (threadsChosen || !takesChat);
+  const nests = Boolean(relayInfo?.nip29?.subgroups || relayGroups?.some((g) => g.parentId));
   const buzzType = isBuzz && group ? buzzChannelType(group.event) : undefined;
   const buzzTopic = isBuzz && group ? buzzChannelTopic(group.event) : undefined;
   // The user's own 10009 list counts as membership: it's cached locally and
@@ -365,10 +393,12 @@ export function GroupPage() {
   const joinedLocally = Boolean(
     userGroupList?.groups.some((g) => g.id === groupId && g.relay === relayUrl),
   );
+  // Buzz stamps `closed` on every channel, so there it says nothing.
+  const takesRequests = Boolean(details?.group?.isClosed) && !isBuzz;
   // Admins may appear only in 39001, so they count as members.
   const isMember =
     isAdmin ||
-    joinedLocally ||
+    (joinedLocally && listedAsMember(membership?.status, takesRequests)) ||
     Boolean(membership?.isMember) ||
     Boolean(user && details?.members.includes(user.pubkey));
   // NIP-29 relays generally accept writes only from members.
@@ -387,7 +417,10 @@ export function GroupPage() {
 
   const handleLeave = async () => {
     try {
-      await leave.mutateAsync({});
+      await leave.mutateAsync({}).catch((e: unknown) => {
+        // Only asked, never let in: there is nothing to leave but the list (relay29 refuses with "unknown member").
+        if (isMember) throw e;
+      });
       updateList({ type: "remove-group", ref: { id: groupId, relay: relayUrl } }).catch(() => undefined);
       toast({ title: t({ id: "groupPage.left", defaultMessage: "Left channel" }) });
     } catch (e) {
@@ -413,6 +446,7 @@ export function GroupPage() {
       await deleteGroup.mutateAsync({});
       updateList({ type: "remove-group", ref: { id: groupId, relay: relayUrl } }).catch(() => undefined);
       toast({ title: t({ id: "groupPage.deleted", defaultMessage: "Channel deleted" }) });
+      navigate(`/s/${relayToRouteParam(relayUrl)}`, { replace: true });
     } catch (e) {
       toast({
         title: t({ id: "groupPage.deleteFailed", defaultMessage: "Delete failed" }),
@@ -484,6 +518,17 @@ export function GroupPage() {
               className="hidden sidebar:inline-flex"
               onClick={() => setSearchOpen(true)}
             />
+            {!isBuzz && takesChat && takesThreads && (
+              <ChatHeaderAction
+                icon={MessagesSquare}
+                label={threadsOpen
+                  ? intl.formatMessage({ id: "groupPage.hideThreads", defaultMessage: "Back to chat" })
+                  : intl.formatMessage({ id: "groupPage.showThreads", defaultMessage: "Show threads" })}
+                tooltip={intl.formatMessage({ id: "groupPage.threads", defaultMessage: "Threads" })}
+                pressed={threadsOpen}
+                onClick={() => setThreadsOpen((v) => !v)}
+              />
+            )}
             {isBuzz && (
               <ChatHeaderAction
                 icon={ScrollText}
@@ -577,6 +622,12 @@ export function GroupPage() {
                     <FormattedMessage id="groupPage.invitePeople" defaultMessage="Invite people" />
                   </DropdownMenuItem>
                 )}
+                {isAdmin && nests && (
+                  <DropdownMenuItem onClick={() => setSubchannelOpen(true)}>
+                    <FolderPlus className="size-4" />
+                    <FormattedMessage id="groupPage.createSubchannel" defaultMessage="Create subchannel" />
+                  </DropdownMenuItem>
+                )}
                 {isAdmin && (
                   <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
                     <Settings2 className="size-4" />
@@ -596,7 +647,7 @@ export function GroupPage() {
                     </DropdownMenuItem>
                   </>
                 )}
-                {user && isMember && (
+                {user && (isMember || joinedLocally) && (
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
@@ -661,10 +712,11 @@ export function GroupPage() {
 
         <AppStageSlot scope={{ kind: "nip29", relayUrl, groupId }} />
 
-        {/* Buzz stamps `closed` on every channel, so the closed/invite-code affordance is NIP-29-only. */}
         {user && !isMember && !isLoading && (
-          <JoinBanner relayUrl={relayUrl} groupId={groupId} isClosed={Boolean(group?.isClosed) && !isBuzz} />
+          <JoinBanner relayUrl={relayUrl} groupId={groupId} isClosed={takesRequests} isPending={takesRequests && membership?.status === "pending"} />
         )}
+
+        {isAdmin && <JoinRequestsBar key={groupId} relayUrl={relayUrl} groupId={groupId} requests={joinRequests} />}
 
         <ChatScopeContext.Provider value={chatScope}>
         <MemberActionsContext.Provider value={memberActionsValue}>
@@ -694,6 +746,8 @@ export function GroupPage() {
               canModerate={isAdmin}
               calendar={calendar}
               searchQuery={searchOpen ? searchQuery : ""}
+              threadsOpen={threadsOpen}
+              onThreadsClose={closeThreads}
             />
           )}
           <div
@@ -749,6 +803,9 @@ export function GroupPage() {
           open={inviteOpen}
           onOpenChange={setInviteOpen}
         />
+      )}
+      {group && subchannelOpen && (
+        <CreateGroupDialog relayUrl={relayUrl} parent={group} open onOpenChange={setSubchannelOpen} />
       )}
       {voiceSwitchDialog}
       <ServerProfileDialog

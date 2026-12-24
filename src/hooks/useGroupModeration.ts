@@ -12,6 +12,7 @@ import {
   KIND_PUT_USER,
   KIND_REMOVE_USER,
 } from "@/lib/nip29";
+import { nowSecs } from "@/lib/relayClock";
 
 import type { NostrFilter, NRelay } from "@nostrify/nostrify";
 import type { NostrRumor } from "@/lib/nostrRumor";
@@ -26,6 +27,10 @@ export interface GroupMetadataPatch {
   isRestricted?: boolean;
   isClosed?: boolean;
   isHidden?: boolean;
+  /** The group to nest under; null makes it a root. */
+  parent?: string | null;
+  /** Every subgroup's id, in order (`orderedChildIds`): a relay refuses a list that leaves one out. */
+  childOrder?: string[];
 }
 
 /** Flag tags and the antonyms relay29 reads to clear them. */
@@ -37,6 +42,7 @@ const FLAG_TAGS: Record<string, keyof GroupMetadataPatch> = {
   open: "isClosed",
   restricted: "isRestricted",
   hidden: "isHidden",
+  child: "childOrder",
 };
 
 /**
@@ -51,7 +57,14 @@ export function metadataTags(patch: GroupMetadataPatch, current?: NostrRumor): s
     const field = FLAG_TAGS[name] ?? (name as keyof GroupMetadataPatch);
     return patch[field] !== undefined;
   };
-  const tags: string[][] = (current?.tags ?? []).filter(([name]) => name !== "d" && !patched(name));
+  // Relays copy a 9002's tags into the 39000, so an earlier edit's `client` and any repeats come back too.
+  const seen = new Set<string>();
+  const tags: string[][] = (current?.tags ?? []).filter((tag) => {
+    const key = JSON.stringify(tag);
+    if (tag[0] === "d" || tag[0] === "client" || patched(tag[0]) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 
   if (patch.name !== undefined) tags.push(["name", patch.name]);
   if (patch.about !== undefined) tags.push(["about", patch.about]);
@@ -66,6 +79,9 @@ export function metadataTags(patch: GroupMetadataPatch, current?: NostrRumor): s
   // `restricted`/`hidden` have no documented antonym tags; omitting one clears it.
   if (patch.isRestricted) tags.push(["restricted"]);
   if (patch.isHidden) tags.push(["hidden"]);
+  // Leaving the tag out is what makes a group a root again.
+  if (patch.parent) tags.push(["parent", patch.parent]);
+  for (const id of patch.childOrder ?? []) tags.push(["child", id]);
   return tags;
 }
 
@@ -121,10 +137,17 @@ export function useGroupModeration(relayUrl: string, groupId: string) {
   });
 
   const editMetadata = useMutation({
-    mutationFn: ({ patch, current }: { patch: GroupMetadataPatch; current?: NostrRumor }) =>
+    mutationFn: ({ patch, current, after = current }: {
+      patch: GroupMetadataPatch;
+      current?: NostrRumor;
+      /** What this edit follows. */
+      after?: Pick<NostrRumor, "created_at">;
+    }) =>
       publishEvent({
         kind: KIND_EDIT_METADATA,
         content: "",
+        // zooid dates the 39000 by this event: in the same second as the last one, the older could win.
+        created_at: Math.max(nowSecs(), (after?.created_at ?? 0) + 1),
         tags: [["h", groupId], ...metadataTags(patch, current)],
         relay: relayUrl,
       }),
@@ -147,7 +170,8 @@ export function useGroupModeration(relayUrl: string, groupId: string) {
       publishEvent({
         kind: KIND_CREATE_INVITE,
         content: "",
-        tags: [["h", groupId], ["code", code]],
+        // groups_relay spends a code on its first use unless it says this.
+        tags: [["h", groupId], ["code", code], ["reusable"]],
         relay: relayUrl,
       }),
   });
@@ -191,6 +215,41 @@ export async function waitForGroupMetadata(
     }
   }
   return false;
+}
+
+/**
+ * Whether the relay's 39000 lists the subgroups in the order an accepted 9002 gave.
+ * groups_relay keeps only one tag of each name it doesn't know, so it answers OK and
+ * stores the last child alone. Undefined when it couldn't be read.
+ */
+export async function keptChildOrder(
+  relay: Pick<NRelay, "query">,
+  groupId: string,
+  relaySelf: string | undefined,
+  order: readonly string[],
+  delays: number[] = [250, 1_000, 2_500],
+): Promise<boolean | undefined> {
+  const filter: NostrFilter = {
+    kinds: [KIND_GROUP_METADATA],
+    "#d": [groupId],
+    ...(relaySelf ? { authors: [relaySelf] } : {}),
+  };
+  let answer: boolean | undefined;
+  let elapsed = 0;
+  for (const at of delays) {
+    await new Promise((resolve) => setTimeout(resolve, at - elapsed));
+    elapsed = at;
+    try {
+      const events = await relay.query([filter], { signal: AbortSignal.timeout(5_000) });
+      const newest = events.sort((a, b) => b.created_at - a.created_at)[0];
+      if (!newest) continue;
+      answer = newest.tags.filter(([n]) => n === "child").map(([, id]) => id).join() === order.join();
+      if (answer) return true;
+    } catch {
+      // A failed read is not an answer; try the next one.
+    }
+  }
+  return answer;
 }
 
 export function useCreateGroup(relayUrl: string) {
