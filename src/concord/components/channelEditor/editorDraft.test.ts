@@ -39,11 +39,27 @@ const base = (over: Partial<EditorBase> = {}): EditorBase => ({
   category: undefined,
   syncedTo: undefined,
   isPrivate: false,
+  systemMessages: "auto",
   rules: {},
   ...over,
 });
 const draft = (over: Partial<EditorDraft> = {}): EditorDraft => ({ ...EMPTY_DRAFT, ...over });
 const kinds = (b: EditorBase, d: EditorDraft) => pendingSteps(b, d).map((s) => s.kind);
+
+describe("system messages", () => {
+  it("move here, nowhere, or back to the automatic choice", () => {
+    expect(pendingSteps(base(), draft({ systemMessages: "here" }))).toEqual([{ kind: "system", to: "here" }]);
+    expect(pendingSteps(base({ systemMessages: "here" }), draft({ systemMessages: "none" }))).toEqual([{ kind: "system", to: "none" }]);
+    expect(pendingSteps(base({ systemMessages: "none" }), draft({ systemMessages: "auto" }))).toEqual([{ kind: "system", to: "auto" }]);
+    expect(kinds(base({ systemMessages: "here" }), draft({ systemMessages: "here" }))).toEqual([]);
+    expect(kinds(base({ systemMessages: "elsewhere" }), draft({ systemMessages: "elsewhere" }))).toEqual([]);
+  });
+
+  it("are not offered to a Channel that isn't public chat", () => {
+    expect(kinds(base(), draft({ systemMessages: "here", view: "voice" }))).toEqual(["view"]);
+    expect(kinds(base(), draft({ systemMessages: "here", isPrivate: true }))).toEqual(["private"]);
+  });
+});
 
 describe("targets", () => {
   it("round-trips a target through its key", () => {
@@ -131,7 +147,7 @@ describe("rules", () => {
 describe("editorValues", () => {
   it("is the fold while nothing was touched", () => {
     const b = base({ name: "voice", topic: "hi", view: "voice", category: CATEGORY, syncedTo: CATEGORY, isPrivate: true });
-    expect(editorValues(b, EMPTY_DRAFT)).toEqual({ name: "voice", topic: "hi", view: "voice", category: CATEGORY, synced: true, isPrivate: true });
+    expect(editorValues(b, EMPTY_DRAFT)).toEqual({ name: "voice", topic: "hi", view: "voice", category: CATEGORY, synced: true, isPrivate: true, systemMessages: "auto" });
   });
 
   it("lays the draft over it", () => {

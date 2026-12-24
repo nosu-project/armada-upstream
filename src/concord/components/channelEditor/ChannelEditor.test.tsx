@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { nip19 } from "nostr-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -30,6 +30,8 @@ const env = vi.hoisted(() => ({
   privatiseChannel: vi.fn(async (_: unknown) => {}),
   publiciseChannel: vi.fn(async (_: unknown) => {}),
   deleteChannel: vi.fn(async (_: unknown) => {}),
+  updateMetadata: vi.fn(async (_: unknown) => {}),
+  systemChannel: undefined as string | undefined,
   toast: vi.fn(),
   rotate: vi.fn(async (_: string) => {}),
   overwrites: [] as unknown[],
@@ -73,6 +75,7 @@ vi.mock("@/concord/hooks/useCommunityActions", () => ({
     nameCategory: vi.fn(async () => {}),
   }),
 }));
+vi.mock("@/concord/hooks/useRoles", () => ({ useMetadataActions: () => ({ updateMetadata: env.updateMetadata }) }));
 vi.mock("@/concord/hooks/useRankedRoles", () => ({
   useRankedRoles: () => ({
     applyRules: env.applyRules,
@@ -93,7 +96,19 @@ vi.mock("@/concord/hooks/useRankedRoles", () => ({
         syncs: { ["1".repeat(64)]: "b".repeat(64) },
       },
       categories: new Map([["b".repeat(64), { idHex: "b".repeat(64), name: "Text", position: "a", deleted: false }]]),
-      channels: new Map(["1", "2", "c", "3"].map((c) => [c.repeat(64), { channelIdHex: c.repeat(64), isPrivate: env.privateIds.has(c.repeat(64)), deleted: false }])),
+      channels: new Map(
+        (["1", "2", "c", "3"] as const).map((c) => [
+          c.repeat(64),
+          {
+            channelIdHex: c.repeat(64),
+            name: { "1": "lounge", "2": "own", c: "general", "3": "staff" }[c],
+            metadata: {},
+            isPrivate: env.privateIds.has(c.repeat(64)),
+            deleted: false,
+          },
+        ]),
+      ),
+      metadata: env.systemChannel === undefined ? undefined : { name: "c", relays: [], custom: { "armada.system_channel": { channel: env.systemChannel } } },
       banned: new Set<string>(),
     },
   }),
@@ -128,6 +143,7 @@ beforeEach(() => {
   env.privateIds = new Set([STAFF]);
   env.me = OWNER;
   env.ranked = true;
+  env.systemChannel = undefined;
   vi.clearAllMocks();
 });
 
@@ -163,6 +179,48 @@ describe("a channel's fields", () => {
     await waitFor(() => expect(env.toast).toHaveBeenCalledWith({ title: "Changes saved" }));
     expect(env.renameChannel).toHaveBeenCalledTimes(1);
     expect(env.setChannelTopic).toHaveBeenCalledTimes(2);
+  });
+
+  const joinMessages = () => screen.getByRole("combobox", { name: "Join messages" });
+  const pick = (name: string) => {
+    fireEvent.keyDown(joinMessages(), { key: "Enter" });
+    fireEvent.click(screen.getByRole("option", { name }));
+    save();
+  };
+
+  it("moves join messages to a channel, nowhere, or back to automatic", async () => {
+    pane(channel({ idHex: SYNCED, name: "lounge" }));
+    expect(joinMessages()).toHaveTextContent("Automatic");
+    pick("This channel");
+    await waitFor(() => expect(env.updateMetadata).toHaveBeenLastCalledWith({ systemChannel: SYNCED }));
+    cleanup();
+    env.systemChannel = SYNCED;
+    pane(channel({ idHex: SYNCED, name: "lounge" }));
+    expect(joinMessages()).toHaveTextContent("This channel");
+    pick("Don't show them");
+    await waitFor(() => expect(env.updateMetadata).toHaveBeenLastCalledWith({ systemChannel: null }));
+    cleanup();
+    env.systemChannel = "none";
+    pane(channel({ idHex: SYNCED, name: "lounge" }));
+    expect(joinMessages()).toHaveTextContent("Don't show them");
+    pick("Automatic");
+    await waitFor(() => expect(env.updateMetadata).toHaveBeenLastCalledWith({ systemChannel: "auto" }));
+  });
+
+  it("names the other channel join messages go to", () => {
+    env.systemChannel = SYNCED;
+    pane(channel());
+    expect(joinMessages()).toHaveTextContent(/^#/);
+  });
+
+  it("offers no join messages to a private channel, and only Manage community may move them", () => {
+    pane(channel({ idHex: STAFF, name: "staff" }));
+    expect(screen.queryByRole("combobox", { name: "Join messages" })).not.toBeInTheDocument();
+    cleanup();
+    env.me = JOINED;
+    pane(channel());
+    expect(joinMessages()).toBeDisabled();
+    expect(screen.getByText("Changing this needs the Manage community permission.")).toBeInTheDocument();
   });
 
   it("drops the draft on Cancel", () => {

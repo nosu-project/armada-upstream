@@ -58,6 +58,16 @@ const {
   Notification,
   screen,
 } = require("electron");
+const { keepStateKey, runUnlockProcess, unlockDirectory, unlockWithKeptKeys } = require("./secretKeys");
+// A process started only to open one secret (secretKeys.js) is not the app: it
+// takes no lock, opens no window and exits.
+const unlockDir = process.platform === "win32" ? unlockDirectory(process.argv) : null;
+if (unlockDir) {
+  runUnlockProcess(unlockDir, { app, safeStorage });
+  return;
+}
+// Before Chromium reads `Local State`, which is when it may replace the key.
+if (process.platform === "win32") keepStateKey(app.getPath("userData"));
 // electron-updater and its dependency tree are ~650 KB of source kept resident
 // once required; only the self-updating packages ever use it, and only once
 // installElectronUpdater runs, so it is required then.
@@ -76,17 +86,20 @@ const {
   internalAppLinkPath,
 } = require("./appOrigin");
 const {
+  RELAUNCH_ENV,
   acquireSingleInstanceLock,
+  appImageRelaunch,
   configureAutoUpdater,
   hasDeveloperIdUpdateSignature,
-  relaunchOptions,
   supportsSelfUpdate,
 } = require("./updateSupport");
 const { integrateAppImage } = require("./desktopIntegration");
 const { listLinuxAudioApplications } = require("./linuxAudioSources");
 const {
   detectLinuxTrayEnvironment,
+  linuxWindowsUseWayland,
   queryStatusNotifierItems,
+  raiseWindow,
 } = require("./traySupport");
 const { PushToTalkController } = require("./pushToTalk");
 const { configureCallScheduling, createCallActivity } = require("./callActivity");
@@ -108,7 +121,7 @@ const {
   stageSite,
 } = require("./webSite");
 const { readWebUpdateChannel, writeWebUpdateChannel } = require("./webUpdateChannel");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const {
   DEFAULT_LINUX_VIDEO_ENCODER_MODE,
   configureLinuxVideoEncoding,
@@ -228,11 +241,26 @@ function watchBundleBoot() {
 }
 
 // A quit rather than app.exit(), so will-quit closes the database before the
-// relauncher, which waits for this process to exit, starts the next one.
+// next instance starts: Electron's relauncher waits for this process to exit,
+// and a relaunched AppImage waits for its single-instance lock.
 function relaunchApp() {
   isQuitting = true;
-  app.relaunch(relaunchOptions({ platform: process.platform, env: process.env }));
-  app.quit();
+  const appImage = appImageRelaunch({ platform: process.platform, env: process.env, argv: process.argv });
+  if (!appImage) {
+    app.relaunch();
+    app.quit();
+    return;
+  }
+  const child = spawn(appImage.file, appImage.args, { detached: true, stdio: "ignore", env: appImage.env });
+  child.once("spawn", () => {
+    child.unref();
+    app.quit();
+  });
+  child.once("error", (error) => {
+    console.warn("[relaunch] could not start the AppImage", error);
+    app.relaunch({ execPath: appImage.file });
+    app.quit();
+  });
 }
 
 function installBundleIpc() {
@@ -768,15 +796,20 @@ function createWindow({ show = !startHidden || !closeToTraySupported } = {}) {
   mainWindow.loadURL(START_URL);
 }
 
+const waylandWindows =
+  process.platform === "linux" &&
+  linuxWindowsUseWayland({
+    ozonePlatform: app.commandLine.getSwitchValue("ozone-platform"),
+    ozonePlatformHint: app.commandLine.getSwitchValue("ozone-platform-hint"),
+  });
+
 function showWindow() {
   stopHiddenTrayMonitor();
   if (!mainWindow) {
     createWindow({ show: true });
     return;
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  raiseWindow(mainWindow, { wayland: waylandWindows });
 }
 
 // ── System tray ──────────────────────────────────────────────────────────────
@@ -1830,6 +1863,30 @@ function installPermissionHandlers() {
 // only lends it the cipher. Buffers cross the bridge as base64 because the
 // bridge carries JSON.
 
+// Chromium writes a new key to `Local State` within 10 s of making it.
+const KEEP_KEY_DELAY_MS = 15_000;
+let keepKeyTimer = null;
+
+/** Keep the key a secret was just encrypted with, once `Local State` has it (secretKeys.js). */
+function scheduleKeepStateKey() {
+  if (process.platform !== "win32" || keepKeyTimer) return;
+  keepKeyTimer = setTimeout(() => {
+    keepKeyTimer = null;
+    keepStateKey(app.getPath("userData"));
+  }, KEEP_KEY_DELAY_MS);
+  keepKeyTimer.unref();
+}
+
+// The renderer stores what it had encrypted in localStorage, which Chromium can
+// hold in memory for a minute: a crash or power cut then loses a new login.
+const FLUSH_SECRET_DELAY_MS = 1_000;
+let flushSecretTimer = null;
+
+function scheduleSecretFlush() {
+  clearTimeout(flushSecretTimer);
+  flushSecretTimer = setTimeout(() => session.defaultSession.flushStorageData(), FLUSH_SECRET_DELAY_MS);
+}
+
 function installSecretIpc() {
   // Whether encryption is usable, plus which backend is doing it. On Linux a
   // machine with no keyring daemon falls back to `basic_text` — a hardcoded
@@ -1854,24 +1911,35 @@ function installSecretIpc() {
     try {
       if (typeof plaintext !== "string") return null;
       if (!safeStorage.isEncryptionAvailable()) return null;
-      return safeStorage.encryptString(plaintext).toString("base64");
+      const ciphertext = safeStorage.encryptString(plaintext).toString("base64");
+      scheduleKeepStateKey();
+      scheduleSecretFlush();
+      return ciphertext;
     } catch {
       return null;
     }
   });
 
   // Returns null rather than throwing when the ciphertext can't be opened (a
-  // reset keyring, a profile copied to another machine). The renderer treats
+  // reset keyring, a profile copied to another machine), on Windows only after
+  // trying the keys Chromium may have replaced. The renderer treats
   // null as "locked, not empty" and must not overwrite the blob — it is very
   // likely the only copy of the user's identity key.
-  handleFromMainWindow("armada:decrypt-secret", (_event, base64) => {
+  handleFromMainWindow("armada:decrypt-secret", async (_event, base64) => {
+    if (typeof base64 !== "string" || !base64) return null;
     try {
-      if (typeof base64 !== "string" || !base64) return null;
-      if (!safeStorage.isEncryptionAvailable()) return null;
-      return safeStorage.decryptString(Buffer.from(base64, "base64"));
+      if (safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(base64, "base64"));
+      }
     } catch {
-      return null;
+      // Not this key's.
     }
+    if (process.platform !== "win32") return null;
+    return unlockWithKeptKeys(base64, {
+      userDataPath: app.getPath("userData"),
+      // Unpackaged, execPath is Electron itself and needs the app's path.
+      execArgs: app.isPackaged ? [] : [app.getAppPath()],
+    });
   });
 }
 
@@ -2255,6 +2323,7 @@ void acquireSingleInstanceLock({
   }
   // Not inherited by anything this instance launches or relaunches.
   delete process.env.APPIMAGE_SILENT_INSTALL;
+  delete process.env[RELAUNCH_ENV];
   // A quitting instance must not reopen its window for an updated one waiting on the lock.
   app.on("second-instance", () => {
     if (!isQuitting) showWindow();
@@ -2365,6 +2434,7 @@ void acquireSingleInstanceLock({
   // deferred until the connection is released. `closeDb` clears the handle
   // before it awaits, so the re-entrant quit falls straight through.
   app.on("will-quit", (event) => {
+    if (process.platform === "win32") keepStateKey(app.getPath("userData"));
     if (!dbServer) return;
     event.preventDefault();
     // Re-quitting from will-quit's own preventDefault continuation is a no-op:

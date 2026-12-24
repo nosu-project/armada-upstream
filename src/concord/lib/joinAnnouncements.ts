@@ -12,16 +12,33 @@ import { channelView } from "@/concord/lib/channelView";
 import type { FoldedControl } from "@/concord/lib/control";
 import type { CoalescedMember } from "@/concord/lib/guestbook";
 import { sentDuringMembership } from "@/concord/lib/membershipFloor";
+import { systemChannelChoice, type SystemChannelChoice } from "@/concord/lib/systemChannel";
 import { clockNowMs } from "@/lib/relayClock";
 
+const publicChats = (folded: FoldedControl) =>
+  [...folded.channels.values()].filter((c) => !c.deleted && !c.isPrivate && channelView(c.metadata) === "chat");
+
 /**
- * The Channel joins are announced in: the welcome Channel while approval to post is
- * on, else a public chat Channel named "general", else the first public chat Channel
- * in sidebar order. Read off the Control fold alone, so every member picks the same one.
+ * The Community's own choice for join lines, `null` for none. A pointer at anything but a
+ * public chat Channel is no choice: `undefined`, the automatic one.
+ */
+export function chosenAnnouncementChannel(folded: FoldedControl | undefined): SystemChannelChoice {
+  const chosen = systemChannelChoice(folded?.metadata);
+  if (!folded || !chosen) return chosen;
+  return publicChats(folded).some((c) => c.channelIdHex === chosen) ? chosen : undefined;
+}
+
+/**
+ * The Channel joins are announced in: the one the Community chose (none if it chose
+ * none) while that is a public chat Channel, else the welcome Channel while approval to
+ * post is on, else a public chat Channel named "general", else the first public chat
+ * Channel in sidebar order. Read off the Control fold alone, so every member picks the same one.
  */
 export function announcementChannel(folded: FoldedControl | undefined): string | undefined {
   if (!folded) return undefined;
-  const chat = [...folded.channels.values()].filter((c) => !c.deleted && !c.isPrivate && channelView(c.metadata) === "chat");
+  const chosen = chosenAnnouncementChannel(folded);
+  if (chosen !== undefined) return chosen ?? undefined;
+  const chat = publicChats(folded);
   if (gateState(folded).on) {
     const welcome = welcomeChannels(folded).find((id) => chat.some((c) => c.channelIdHex === id));
     if (welcome) return welcome;

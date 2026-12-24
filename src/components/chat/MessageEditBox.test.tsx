@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { nip19 } from "nostr-tools";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,16 @@ vi.mock("@/components/DisplayName", () => ({
   DisplayName: ({ name }: { name?: string }) => <span>{name ?? "Alice"}</span>,
 }));
 vi.mock("@/components/BotPill", () => ({ BotPill: () => null }));
+vi.mock("@/hooks/useCurrentUser", () => ({ useCurrentUser: () => ({ user: { pubkey: "a".repeat(64) } }) }));
+vi.mock("@/hooks/useUploadFile", () => ({ useUploadFile: () => ({ mutateAsync: vi.fn() }), useUploadPreflight: () => vi.fn() }));
+vi.mock("@/components/chat/AttachmentTray", () => ({
+  AttachmentPreviewImage: ({ url }: { url: string }) => <img alt="" data-url={url} />,
+}));
+const uploadAttachment = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/attachmentUpload", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/attachmentUpload")>()),
+  uploadAttachment,
+}));
 
 import { MessageEditBox } from "@/components/chat/MessageEditBox";
 import { MentionRosterContext } from "@/components/chat/mentionRoster";
@@ -108,5 +118,115 @@ describe("MessageEditBox emoji", () => {
     const { field, onSubmit } = setup(undefined, { content: "hi :party:", tags: party });
     fireEvent.keyDown(field, { key: "Enter" });
     expect(onSubmit).toHaveBeenCalledWith("hi :party:", []);
+  });
+});
+
+describe("MessageEditBox images", () => {
+  const concord = { kind: "concord", community: {}, channel: {} } as AppScope;
+  const oldUrl = `https://blossom.example/${"1".padStart(64, "0")}.bin`;
+  const newUrl = `https://blossom.example/${"2".padStart(64, "0")}.bin`;
+  const enc = ["encryption-algorithm aes-gcm", `decryption-key ${"a".repeat(64)}`, `decryption-nonce ${"b".repeat(32)}`];
+  const oldImeta = ["imeta", `url ${oldUrl}`, "m image/png", ...enc];
+  const pick = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Replace image" }));
+    const input = screen.getByTestId("edit-replace-image-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(["png"], "new.png", { type: "image/png" })] } });
+  };
+
+  it("uploads a new image in place of the old, and saves it in the text and the edit's imeta", async () => {
+    uploadAttachment.mockResolvedValueOnce({
+      url: newUrl,
+      tags: [["url", newUrl], ["m", "image/png"], ["x", "f".repeat(64)]],
+      encryption: { algorithm: "aes-gcm", key: "c".repeat(64), nonce: "d".repeat(32), ox: "e".repeat(64) },
+      isAudio: false,
+    });
+    const { field, onSubmit } = setup(undefined, { content: `look\n${oldUrl}`, tags: [oldImeta], scope: concord });
+    pick();
+    expect(uploadAttachment.mock.calls[0][1]).toMatchObject({ encrypt: true });
+    await waitFor(() => expect(document.querySelector(`img[data-url="${newUrl}"]`)).not.toBeNull());
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith(`look\n${newUrl}`, [[
+      "imeta", `url ${newUrl}`, "m image/png", `x ${"f".repeat(64)}`,
+      "encryption-algorithm aes-gcm", `decryption-key ${"c".repeat(64)}`, `decryption-nonce ${"d".repeat(32)}`, `ox ${"e".repeat(64)}`,
+    ]]);
+  });
+
+  it("holds the save while the new image uploads", async () => {
+    let finish: (value: undefined) => void = () => {};
+    uploadAttachment.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const { field, onSubmit } = setup(undefined, { content: `look\n${oldUrl}`, tags: [oldImeta], scope: concord });
+    pick();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeDisabled());
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    await act(async () => finish(undefined));
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith(`look\n${oldUrl}`, []);
+  });
+
+  it("removes an image from the text and the edit's attachment set", () => {
+    const { field, onSubmit } = setup(undefined, { content: `look\n${oldUrl}`, tags: [oldImeta], scope: concord });
+    fireEvent.click(screen.getByRole("button", { name: "Remove image" }));
+    expect(document.querySelector("img[data-url]")).toBeNull();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith("look", [["imeta"]]);
+  });
+
+  it("won't save a message whose only image was removed", () => {
+    const { field, onSubmit } = setup(undefined, { content: oldUrl, tags: [oldImeta], scope: concord });
+    fireEvent.click(screen.getByRole("button", { name: "Remove image" }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["beside the message's own", `look\n${oldUrl}`, [oldImeta]],
+    ["to a message that had none", "look", []],
+  ])("adds several images %s", async (_, content, tags) => {
+    const urls = ["3", "4"].map((n) => `https://blossom.example/${n.padStart(64, "0")}.bin`);
+    for (const url of urls) uploadAttachment.mockResolvedValueOnce({ url, tags: [["url", url], ["m", "image/png"]], isAudio: false });
+    const { field, onSubmit } = setup(undefined, { content, tags, scope: concord });
+    fireEvent.change(screen.getByTestId("edit-add-image-input"), {
+      target: { files: urls.map((_url, i) => new File(["png"], `${i}.png`, { type: "image/png" })) },
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith([content, ...urls].join("\n"), [...tags, ...urls.map((url) => ["imeta", `url ${url}`, "m image/png"])]);
+  });
+
+  it("offers no image changes where an edit can't carry them", () => {
+    setup(undefined, { content: `look\n${oldUrl}`, tags: [oldImeta] });
+    expect(screen.queryByRole("button", { name: "Add images" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Replace image" })).toBeNull();
+  });
+});
+
+describe("MessageEditBox resize", () => {
+  // jsdom has no PointerEvent; a MouseEvent carries the button and coordinates.
+  globalThis.PointerEvent ??= class extends MouseEvent {} as unknown as typeof PointerEvent;
+
+  it("takes the height its bottom edge is dragged to, past the automatic ceiling, and double-click resets it", () => {
+    const { field } = setup(undefined);
+    const handle = document.querySelector<HTMLElement>('[data-resize-handle="bottom"]')!;
+    handle.setPointerCapture = vi.fn();
+    handle.hasPointerCapture = () => true;
+    handle.releasePointerCapture = vi.fn();
+    expect(field.style.height).toBe("0px");
+
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 100 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientY: 340 });
+    fireEvent.pointerUp(handle, { pointerId: 1, clientY: 340 });
+    expect(field.style.height).toBe("240px");
+    expect(field.style.maxHeight).toBe("none");
+
+    // Moves after the drag ended change nothing.
+    fireEvent.pointerMove(handle, { pointerId: 1, clientY: 500 });
+    expect(field.style.height).toBe("240px");
+
+    fireEvent.doubleClick(handle);
+    expect(field.style.height).toBe("0px");
+    expect(field.style.maxHeight).toBe("");
   });
 });
