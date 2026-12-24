@@ -10,7 +10,7 @@
 import { decode as nip19Decode } from "nostr-tools/nip19";
 
 import { defineMessages, t } from "@/i18n/intl";
-import { ALL_MEDIA_EXTS } from "@/lib/mediaUrls";
+import { ALL_MEDIA_EXTS, FIRST_LINK } from "@/lib/mediaUrls";
 import { isWebxdcMime } from "@/lib/webxdcMime";
 
 /** NIP-17 file message — its content is a URL, not prose. */
@@ -30,10 +30,11 @@ export const NOTIFICATION_FALLBACK_ICON = "/favicon.png";
 export const NOTIFICATION_BADGE_ICON = "/badge-96.png";
 
 /**
- * A media URL plus preceding whitespace (so stripping leaves no double space).
+ * A media URL plus preceding whitespace (so stripping leaves no double space), which is
+ * tried only from where it starts, or a long run of it would be read again from each space.
  * Group 1 captures the extension. Mirrors `IMETA_MEDIA_URL_REGEX` and Android's `MEDIA_URL`.
  */
-const MEDIA_URL = new RegExp(`\\s*https?://\\S+\\.(${ALL_MEDIA_EXTS})(?:\\?\\S*)?`, "gi");
+const MEDIA_URL = new RegExp(`(?<!\\s)\\s*${FIRST_LINK}\\S+\\.(${ALL_MEDIA_EXTS})(?:\\?\\S*)?`, "gi");
 
 /**
  * A NIP-21 `nostr:npub…` / `nostr:nprofile…` mention starting a token, so one

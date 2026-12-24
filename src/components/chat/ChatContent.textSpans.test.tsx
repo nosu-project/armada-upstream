@@ -68,6 +68,12 @@ describe("coloured text", () => {
     expect(painted(container).map((r) => r.textContent).join("")).toContain("now");
   });
 
+  it("ends a colour in a covered spoiler, whose words aren't in the page", () => {
+    const { container } = show(sent("<color pink>see ||https://example.com/i.png secret</color> more|| now", "d"));
+    expect(container.textContent).not.toContain("secret");
+    expect(painted(container).map((r) => r.textContent).join("")).toBe("see");
+  });
+
   it("ignores a span that names other text", () => {
     const event = sent("<rainbow>hi</rainbow>", "8");
     const { container } = show({ ...event, tags: [["color", "0", "99", "rainbow"]] });
@@ -99,11 +105,13 @@ describe("marks never change how a message parses", () => {
     "**bold** and *it* and __under__ ~~gone~~ ||secret|| done",
     "# Heading\n> quote line\n- item one\n1. first\n-# small print",
     "see https://example.com/a_(b) and <https://x.io> then www.test.org ok",
+    "**https://example.com/a** and _see https://example.com/b_ then ~~https://example.com/c~~ ok",
     "hi nostr:npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m and #tag :wave: \\*not\\*",
     "`inline *code*` then\n```js\nconst a = 1;\n```\nafter",
     "| a | b |\n|---|---|\n| 1 | 2 |\n\n---\nend",
     "[label](https://example.com) ![img](https://example.com/i.png) tail",
     "emoji 👍🏽 and 🏳️‍🌈 mixed with **bold👀** text",
+    "see ||https://example.com/i.png under|| and ||- one\n- two|| end",
   ];
   const unwrap = (root: HTMLElement) => {
     for (const s of [...root.querySelectorAll("span[style]")]) s.replaceWith(...s.childNodes);

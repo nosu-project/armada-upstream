@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { linkLabelSpoofs, orderedListIndent, parseInline, parseInlineRun, splitInlineCode, splitMarkdownBlocks, splitMarkdownLinks, withoutCode } from "./markdown";
+import { cutSpoilers, linkLabelSpoofs, orderedListIndent, parseInline, parseInlineRun, splitInlineCode, splitMarkdownBlocks, splitMarkdownLinks, withoutCode } from "./markdown";
 
 describe("splitMarkdownBlocks", () => {
   it("passes plain text through as one block", () => {
@@ -219,8 +219,58 @@ describe("parseInline", () => {
     expect(parseInline("** **")).toEqual([{ type: "text", value: "** **" }]);
   });
 
+  it("stops nesting styles at a fixed depth", () => {
+    // `||||` is two of them, so a message can open thousands.
+    let depth = 0;
+    let nodes = parseInline("||".repeat(20_000));
+    while (nodes[0].type === "spoiler") {
+      depth++;
+      nodes = nodes[0].children;
+    }
+    expect(depth).toBe(32);
+    expect(nodes).toEqual([{ type: "text", value: "||".repeat(20_000 - 64) }]);
+  });
+
+  it("finds each style as though nothing stood before the last one", () => {
+    expect(parseInline("**a**_b_*c*")).toEqual([
+      { type: "strong", children: [{ type: "text", value: "a" }] },
+      { type: "em", children: [{ type: "text", value: "b" }] },
+      { type: "em", children: [{ type: "text", value: "c" }] },
+    ]);
+    expect(parseInline("*a **b* c** ||d *e||*")).toEqual([
+      { type: "text", value: "*a " },
+      { type: "strong", children: [{ type: "text", value: "b* c" }] },
+      { type: "text", value: " " },
+      { type: "spoiler", children: [{ type: "text", value: "d *e" }] },
+      { type: "text", value: "*" },
+    ]);
+  });
+
   it("leaves stray asterisks literal", () => {
     expect(parseInline("2 * 3 = 6")).toEqual([{ type: "text", value: "2 * 3 = 6" }]);
+  });
+});
+
+describe("cutSpoilers", () => {
+  it("cuts a run at the spoilers it is parsed into, and leaves the rest as written", () => {
+    expect(cutSpoilers(["a ||b ", { atom: 1 }, "|| **c ||\\*d|| e** \\*f || g"])).toEqual([
+      "a ",
+      { hidden: ["b ", { atom: 1 }] },
+      " **c ",
+      { hidden: ["\\*d"] },
+      " e** \\*f ",
+      { bars: true },
+      " g",
+    ]);
+  });
+
+  it("has a mark for each that a style keeps from pairing", () => {
+    expect(cutSpoilers(["**a ||b** c||"])).toEqual(["**a ", { bars: true }, "b** c", { bars: true }]);
+    expect(cutSpoilers(["\\||a|| ", { atom: 1 }])).toEqual(["\\||a", { bars: true }, " ", { atom: 1 }]);
+  });
+
+  it("hides all of one within another", () => {
+    expect(cutSpoilers(["|||| *a* ||||"])).toEqual([{ hidden: ["|| *a* ||"] }]);
   });
 });
 
@@ -465,6 +515,14 @@ describe("splitMarkdownBlocks (tables)", () => {
   it("parses a table inside a quote", () => {
     expect(splitMarkdownBlocks("> | a |\n> |---|\n> | 1 |")).toEqual([
       { type: "quote", blocks: [{ type: "table", align: [undefined], header: ["a"], rows: [["1"]] }] },
+    ]);
+  });
+
+  it("ends at a || on its own line, which closes a spoiler around it", () => {
+    expect(splitMarkdownBlocks("||\n| a |\n|---|\n| 1 |\n||\nafter")).toEqual([
+      { type: "text", text: "||" },
+      { type: "table", align: [undefined], header: ["a"], rows: [["1"]] },
+      { type: "text", text: "||\nafter" },
     ]);
   });
 });
